@@ -1,5 +1,7 @@
 # Codex Usage Monitor — Development Kit v1.0
 
+[![CI](https://github.com/denwir/CodexUsageMonitor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/denwir/CodexUsageMonitor/actions/workflows/ci.yml) [![Security](https://github.com/denwir/CodexUsageMonitor/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/denwir/CodexUsageMonitor/actions/workflows/security.yml)
+
 Проект нативного монитора лимитов Codex для Windows 11 x64. Rust 2024, MSVC.
 
 ## Реальные лимиты в трее
@@ -28,3 +30,7 @@
 AGENTS.md — правила; SPEC.md — требования; ARCHITECTURE.md — архитектура; UI_SPEC.md и design/tokens.json — дизайн; ROADMAP.md — этапы; TEST_PLAN.md — приёмка; START_PROMPT.md — запуск; PROTOCOL.md — проверка источника данных; config.example.toml — проект конфигурации.
 
 Приоритет: безопасность и корректность SPEC, затем UI_SPEC для визуальных решений. При противоречии остановить затронутую работу и описать вопрос. Все показатели производительности — цели, не измеренные результаты. API Codex и размещение виджета требуют проверки на реальной Windows. Ссылки на документацию — отправные точки, не подтверждение актуальной версии.
+
+## CI/CD
+
+CI проверяет форматирование, Clippy, тесты и release-сборку на Windows x64; smoke-тест использует демонстрационные данные. EXE доступен в Actions → Artifacts. Security проверяет Cargo.lock на известные уязвимости. Dependabot еженедельно предлагает обновления. Для релиза после ручной проверки Windows и согласования версии создайте тег v<версия Cargo.toml>: Release соберёт ZIP и SHA256 и создаст черновик релиза. Опубликуйте его вручную после проверки. Codex CLI и авторизация не нужны для CI.
