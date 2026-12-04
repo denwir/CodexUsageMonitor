@@ -1,0 +1,75 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo +stable install cargo-audit --locked
+      - run: cargo +stable audit
+  build:
+    name: Windows x64 Release
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Setup Rust
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Tests
+        run: cargo test --locked --all-features
+      - name: Release build
+        run: cargo build --locked --release
+      - name: Mock smoke test
+        run: .\target\release\codex-usage-monitor.exe config.example.toml
+      - name: Validate version and package
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -eq 'codex-usage-monitor').version
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag does not match Cargo.toml version" }
+          New-Item -ItemType Directory -Force dist
+          Copy-Item target/release/codex-usage-monitor.exe, config.example.toml, README.md dist/
+          $zip = "CodexUsageMonitor-$env:GITHUB_REF_NAME-windows-x64.zip"
+          Compress-Archive -Path dist/* -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Set-Content "$zip.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-package
+          path: |
+            CodexUsageMonitor-*.zip
+            CodexUsageMonitor-*.zip.sha256
+          if-no-files-found: error
+  publish:
+    needs: [audit, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-package
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" CodexUsageMonitor-*.zip CodexUsageMonitor-*.zip.sha256 --verify-tag --generate-notes --title "Codex Usage Monitor $GITHUB_REF_NAME" --draft
