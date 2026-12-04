@@ -59,6 +59,8 @@ const POSITIONS: [Option<WidgetPosition>; 5] = [
 
 const WIDTH: i32 = 620;
 const HEIGHT: i32 = 466;
+const FORM_HEIGHT: i32 = 419;
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
 const PANELS: [[i32; 4]; 3] = [[16, 42, 588, 122], [16, 169, 588, 99], [16, 273, 588, 136]];
 
 pub(super) struct Dialog {
@@ -159,6 +161,25 @@ fn window_origin(work: RECT, width: i32, height: i32, saved: Option<POINT>) -> P
     )
 }
 
+fn fit_window(work: RECT, dpi: u32, saved: Option<POINT>) -> Result<RECT> {
+    let mut bounds = RECT {
+        right: px(WIDTH, dpi),
+        bottom: px(HEIGHT, dpi),
+        ..Default::default()
+    };
+    // SAFETY: The caller supplies the monitor DPI and bounds is writable.
+    unsafe { AdjustWindowRectExForDpi(&mut bounds, STYLE, false, WS_EX_DLGMODALFRAME, dpi)? };
+    let width = (bounds.right - bounds.left).min(work.right - work.left);
+    let height = (bounds.bottom - bounds.top).min(work.bottom - work.top);
+    let origin = window_origin(work, width, height, saved);
+    Ok(RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + width,
+        bottom: origin.y + height,
+    })
+}
+
 impl Dialog {
     pub fn hwnd(&self) -> HWND {
         self.window.0
@@ -222,13 +243,12 @@ impl Dialog {
                 ..Default::default()
             };
             GetMonitorInfoW(monitor, &mut info).ok()?;
-            let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
             let title = wide(t("Настройки Codex Usage", "Codex Usage settings"));
             let hwnd = CreateWindowExW(
                 WS_EX_DLGMODALFRAME,
                 CLASS,
                 PCWSTR(title.as_ptr()),
-                style,
+                STYLE,
                 info.rcWork.left,
                 info.rcWork.top,
                 1,
@@ -240,30 +260,36 @@ impl Dialog {
             )?;
             let window = Window(hwnd);
             let dpi = GetDpiForWindow(hwnd).max(96);
-            let mut bounds = RECT {
-                right: px(WIDTH, dpi),
-                bottom: px(HEIGHT, dpi),
-                ..Default::default()
-            };
-            AdjustWindowRectExForDpi(&mut bounds, style, false, WS_EX_DLGMODALFRAME, dpi)?;
-            let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
-            let position = window_origin(
-                info.rcWork,
-                width,
-                height,
-                saved.filter(|_| target.is_some()),
-            );
+            let bounds = fit_window(info.rcWork, dpi, saved.filter(|_| target.is_some()))?;
             SetWindowPos(
                 hwnd,
                 None,
-                position.x,
-                position.y,
-                width,
-                height,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
+            let form_window = |parent| {
+                CreateWindowExW(
+                    WS_EX_CONTROLPARENT,
+                    CLASS,
+                    PCWSTR::null(),
+                    WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(parent),
+                    None,
+                    Some(module),
+                    None,
+                )
+            };
+            let viewport = form_window(hwnd)?;
+            let form = form_window(viewport)?;
             let controls = RefCell::new(Vec::new());
-            let control = |class, text: &[u16], id, style: WINDOW_STYLE, bounds, kind| {
+            let control = |class, text: &[u16], id, style: WINDOW_STYLE, bounds: [i32; 4], kind| {
                 let handle = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     class,
@@ -273,7 +299,7 @@ impl Dialog {
                     0,
                     0,
                     0,
-                    Some(hwnd),
+                    Some(if bounds[1] < FORM_HEIGHT { form } else { hwnd }),
                     (id != 0).then_some(HMENU(id as *mut _)),
                     Some(module),
                     None,
@@ -523,6 +549,8 @@ impl Dialog {
                 palette,
                 dpi,
                 controls.into_inner(),
+                viewport,
+                form,
             )?);
             let dialog = Self { window, appearance };
             dialog.appearance.attach(hwnd)?;
@@ -541,7 +569,7 @@ impl Dialog {
         // SAFETY: The controls are children of the owned dialog. String buffers are sized
         // by GetWindowTextLengthW and remain valid through GetWindowTextW.
         unsafe {
-            let item = |id| GetDlgItem(Some(self.hwnd()), id as i32).map_err(|_| invalid);
+            let item = |id| GetDlgItem(Some(self.appearance.form), id as i32).map_err(|_| invalid);
             let text = |id| -> std::result::Result<Vec<u16>, &'static str> {
                 let ctrl = item(id)?;
                 let mut value = vec![0; GetWindowTextLengthW(ctrl).max(0) as usize + 1];
@@ -613,6 +641,21 @@ unsafe extern "system" fn dialog_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_dpi_settings_fit_the_available_work_area() {
+        let work = RECT {
+            left: -1280,
+            top: 0,
+            right: 0,
+            bottom: 720,
+        };
+        let bounds = fit_window(work, 192, Some(POINT { x: -180, y: 450 })).unwrap();
+        assert_eq!(bounds.bottom, work.bottom);
+        assert_eq!(bounds.top, work.top);
+        assert_eq!(bounds.right, work.right);
+        assert!(bounds.left >= work.left);
+    }
 
     #[test]
     fn settings_position_survives_restart_and_stays_in_the_work_area() {
