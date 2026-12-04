@@ -188,17 +188,15 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
         self.send(request).await?;
         loop {
             let mut response = self.receive().await?;
-            if let Some(method) = notification(&response) {
-                if method == "account/updated" {
-                    return Err(ProviderError::AccountChanged);
-                }
-                continue;
+            if account_changed(&response) {
+                return Err(ProviderError::AccountChanged);
             }
             if response.get("method").is_some()
                 || response.get("id").and_then(Value::as_u64) != Some(id)
             {
                 continue;
             }
+            self.check_queued_account_updates().await?;
             return match (response.get("result").is_some(), response.get("error")) {
                 (true, None) => Ok(response["result"].take()),
                 (false, Some(error)) => match error.get("code").and_then(Value::as_i64) {
@@ -208,6 +206,22 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
                 },
                 _ => Err(ProviderError::InvalidMessage),
             };
+        }
+    }
+
+    async fn check_queued_account_updates(&mut self) -> Result<(), ProviderError> {
+        // A notification queued behind the reply can invalidate it before publication.
+        loop {
+            tokio::select! {
+                biased;
+                message = self.receive() => match message {
+                    Ok(message) if account_changed(&message) => return Err(ProviderError::AccountChanged),
+                    Ok(_) => {},
+                    Err(ProviderError::EndOfStream) => return Ok(()),
+                    Err(error) => return Err(error),
+                },
+                _ = std::future::ready(()) => return Ok(()),
+            }
         }
     }
 
@@ -236,6 +250,13 @@ pub(super) fn notification(message: &Value) -> Option<&str> {
         return None;
     }
     message.get("method")?.as_str()
+}
+
+pub(super) fn account_changed(message: &Value) -> bool {
+    let params = &message["params"];
+    notification(message) == Some("account/updated")
+        && !(params["reason"].as_str() == Some("workspaceRoutingReady")
+            && params.get("authMode").is_none_or(|mode| mode == "chatgpt"))
 }
 
 #[cfg(test)]
@@ -304,29 +325,61 @@ mod tests {
             "\n",
             r#"{"id":1,"result":{"matched":true}}"#,
             "\r\n",
-            r#"{"id":2,"error":{"code":-32603,"message":"redacted fixture text"}}"#,
-            "\n",
         );
         let mut wire = Wire::new(BufReader::new(input.as_bytes()), sink());
         assert_eq!(
             wire.request("example", None).await,
             Ok(json!({"matched": true}))
         );
+        assert_eq!(wire.receive().await, Err(ProviderError::EndOfStream));
+
+        let error =
+            b"{\"id\":1,\"error\":{\"code\":-32603,\"message\":\"redacted fixture text\"}}\n";
+        let mut wire = Wire::new(BufReader::new(&error[..]), sink());
         assert_eq!(
             wire.request("example", None).await,
             Err(ProviderError::Server(-32603))
         );
-        assert_eq!(wire.receive().await, Err(ProviderError::EndOfStream));
     }
 
     #[tokio::test]
-    async fn account_change_interrupts_a_read() {
-        let input = concat!(r#"{"method":"account/updated","params":{}}"#, "\n");
-        let mut wire = Wire::new(BufReader::new(input.as_bytes()), sink());
-        assert_eq!(
-            wire.request("account/rateLimits/read", None).await,
-            Err(ProviderError::AccountChanged)
-        );
+    async fn account_updates_are_checked_on_both_sides_of_the_correlated_reply() {
+        for (params, changes_account) in [
+            (json!({"authMode": "chatgpt", "planType": "plus"}), true),
+            (json!({"authMode": "chatgpt", "reason": null}), true),
+            (
+                json!({"authMode": null, "planType": null, "reason": null}),
+                true,
+            ),
+            (
+                json!({"authMode": "chatgpt", "reason": "futureReason"}),
+                true,
+            ),
+            (json!({"authMode": "chatgpt", "reason": 42}), true),
+            (
+                json!({"authMode": null, "reason": "workspaceRoutingReady"}),
+                true,
+            ),
+            (json!({"reason": "workspaceRoutingReady"}), false),
+            (
+                json!({"authMode": "chatgpt", "planType": "plus", "reason": "workspaceRoutingReady"}),
+                false,
+            ),
+        ] {
+            let update = json!({"method": "account/updated", "params": params});
+            let result = json!({"rateLimits": {}});
+            let reply = json!({"id": 1, "result": result});
+            for frames in [[&update, &reply], [&reply, &update]] {
+                let input = format!("{}\n{}\n", frames[0], frames[1]);
+                let mut wire = Wire::new(BufReader::new(input.as_bytes()), sink());
+                let actual = wire.request("account/rateLimits/read", None).await;
+                if changes_account {
+                    assert_eq!(actual, Err(ProviderError::AccountChanged), "{input}");
+                } else {
+                    assert_eq!(actual, Ok(result.clone()), "{input}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

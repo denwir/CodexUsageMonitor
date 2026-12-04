@@ -19,10 +19,19 @@ while ($null -ne ($line = [Console]::ReadLine())) {
         'initialized' {
             if ($request.id) { exit 96 }
             $initialized = $true
+            if ($mode -eq 'routing') {
+                Send-Frame @{ method = 'account/updated'; params = @{
+                    authMode = 'chatgpt'; planType = 'plus'; reason = 'workspaceRoutingReady'
+                } }
+            }
         }
         'account/read' {
             if (!$initialized -or $request.params.refreshToken -ne $false) { exit 96 }
             $accountReads++
+            if ($mode -eq 'logout' -and $accountReads -gt 1) {
+                Send-Frame @{ id = $request.id; result = @{ account = $null } }
+                continue
+            }
             $name = if ($mode -eq 'switch' -and $accountReads -gt 1) { 'second' } else { 'first' }
             Send-Frame @{ id = $request.id; result = @{
                 account = @{ type = 'chatgpt'; email = "$name@example.invalid"; planType = 'plus' }
@@ -39,11 +48,29 @@ while ($null -ne ($line = [Console]::ReadLine())) {
                 Send-Frame @{ id = $request.id; error = @{ code = -32603; message = 'synthetic failure' } }
                 continue
             }
+            if ($mode -eq 'notify-switch' -and $accountReads -gt 1) {
+                Send-Frame @{ method = 'account/updated'; params = @{
+                    authMode = 'chatgpt'; planType = 'plus'; reason = $null
+                } }
+            }
             Send-Frame @{ id = $request.id; result = @{ rateLimits = @{
                 limitId = 'codex'
                 primary = @{ windowDurationMins = 300; usedPercent = 27 }
                 secondary = @{ windowDurationMins = 10080; usedPercent = 44 }
             } } }
+            if ($accountReads -eq 1 -and $mode -in 'routing', 'logout') {
+                while (![IO.File]::Exists("$trace.go")) { Start-Sleep -Milliseconds 30 }
+                if ($mode -eq 'routing') {
+                    Send-Frame @{ method = 'account/updated'; params = @{
+                        authMode = 'chatgpt'; planType = 'plus'; reason = 'workspaceRoutingReady'
+                    } }
+                    [IO.File]::AppendAllText($trace, "routing`n")
+                } else {
+                    Send-Frame @{ method = 'account/updated'; params = @{
+                        authMode = $null; planType = $null; reason = $null
+                    } }
+                }
+            }
             if ($mode -eq 'event' -and $accountReads -eq 1) {
                 Send-Frame @{ method = 'account/rateLimits/updated'; params = @{} }
                 Start-Sleep -Milliseconds 5350
