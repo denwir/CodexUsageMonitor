@@ -13,7 +13,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-numerics = "0.3"
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "UI_ViewManagement",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
