@@ -1,0 +1,414 @@
+use serde::{Deserialize, Deserializer, de::Error};
+
+use crate::domain::usage::{LimitBand, RemainingPercent, Thresholds};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rgb(pub u8, pub u8, pub u8);
+
+impl<'de> Deserialize<'de> for Rgb {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        let hex = raw.strip_prefix('#').filter(|hex| hex.len() == 6);
+        let value = hex
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .ok_or_else(|| D::Error::custom("expected #RRGGBB"))?;
+        Ok(Self((value >> 16) as u8, (value >> 8) as u8, value as u8))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct Palette {
+    pub window: Rgb,
+    pub card: Rgb,
+    pub control: Rgb,
+    pub border: Rgb,
+    pub text: Rgb,
+    pub secondary: Rgb,
+    pub track: Rgb,
+    pub healthy: Rgb,
+    pub warning: Rgb,
+    pub critical: Rgb,
+    pub unknown: Rgb,
+    pub accent: Rgb,
+}
+
+impl Palette {
+    pub fn band(self, band: LimitBand) -> Rgb {
+        match band {
+            LimitBand::Unknown => self.unknown,
+            LimitBand::Exhausted | LimitBand::Critical => self.critical,
+            LimitBand::Warning => self.warning,
+            LimitBand::Healthy => self.healthy,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Themes {
+    pub light: Palette,
+    pub dark: Palette,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Font {
+    pub family: String,
+    pub fallback: String,
+    pub display: (f32, u16),
+    pub title: (f32, u16),
+    pub body: (f32, u16),
+    pub caption: (f32, u16),
+    #[serde(rename = "widgetLabel")]
+    pub widget_label: (f32, u16),
+    #[serde(rename = "widgetValue")]
+    pub widget_value: (f32, u16),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Popup {
+    pub width: i32,
+    pub height: i32,
+    pub radius: i32,
+    pub ring_diameter: f32,
+    pub ring_stroke: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Widget {
+    pub width: i32,
+    pub height: i32,
+    pub track_width: i32,
+    pub track_height: i32,
+    pub radius: i32,
+    pub hover_opacity: f64,
+    pub pressed_opacity: f64,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Tokens {
+    pub themes: Themes,
+    pub font: Font,
+    pub popup: Popup,
+    pub widget: Widget,
+}
+
+impl Tokens {
+    pub fn load() -> Result<Self, serde_json::Error> {
+        serde_json::from_str(include_str!("../../design/tokens.json"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+
+    pub fn contains(self, other: Self) -> bool {
+        other.width() > 0
+            && other.height() > 0
+            && self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+
+    pub fn contains_point(self, x: i32, y: i32) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
+}
+
+pub(crate) fn px(dip: i32, dpi: u32) -> i32 {
+    ((i64::from(dip) * i64::from(dpi) + 48) / 96) as i32
+}
+
+pub(crate) fn place_widget(
+    widget: &Widget,
+    dpi: u32,
+    bar: Rect,
+    group: Rect,
+    tray: Rect,
+    occupied: &[Rect],
+) -> Option<Rect> {
+    if dpi == 0 || !bar.contains(group) || !bar.contains(tray) {
+        return None;
+    }
+    let width = px(widget.width, dpi);
+    let height = px(widget.height, dpi);
+    let gap = px(8, dpi);
+    let top = bar.top + (bar.height() - height) / 2;
+    let fits = |left| {
+        let region = Rect {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        (bar.contains(region)
+            && region.right <= tray.left
+            && !occupied.iter().any(|item| region.intersects(*item)))
+        .then_some(region)
+    };
+    fits(group.right + gap).or_else(|| {
+        // Start/Search/Task View may be separate UIA elements immediately beside the app list.
+        let mut leading_edge = group.left;
+        while let Some(next) = occupied
+            .iter()
+            .filter(|item| {
+                item.left < leading_edge
+                    && item.right >= leading_edge - gap
+                    && item.top < top + height
+                    && top < item.bottom
+            })
+            .map(|item| item.left)
+            .min()
+        {
+            leading_edge = next;
+        }
+        fits(leading_edge - gap - width)
+    })
+}
+
+pub(crate) fn fill_length(width: i32, value: Option<RemainingPercent>) -> i32 {
+    value
+        .filter(|value| value.fraction() > 0.0)
+        .map_or(0, |value| {
+            (f64::from(width) * value.fraction()).round().max(1.0) as i32
+        })
+}
+
+pub(crate) fn place_popup(anchor: Rect, work: Rect, width: i32, height: i32, gap: i32) -> Rect {
+    let width = width.min(work.width());
+    let height = height.min(work.height());
+    let left = (anchor.left + (anchor.width() - width) / 2).clamp(work.left, work.right - width);
+    let above = anchor.top - gap - height;
+    let top = if above >= work.top {
+        above
+    } else {
+        anchor.bottom + gap
+    }
+    .clamp(work.top, work.bottom - height);
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+pub(crate) fn icon_pixels(
+    size: usize,
+    palette: Palette,
+    thresholds: Thresholds,
+    remaining: [Option<RemainingPercent>; 2],
+) -> Vec<u8> {
+    let mut pixels = vec![0; size * size * 4];
+    let mut pixel = |x: usize, y: usize, rgb: Rgb| {
+        let i = (y * size + x) * 4;
+        pixels[i..i + 4].copy_from_slice(&[rgb.2, rgb.1, rgb.0, 255]);
+    };
+    let top = size / 8;
+    let bottom = size - top;
+    let width = size / 4;
+    let edge = (size / 16).max(1);
+    for (left, value) in [size / 8, size - size / 8 - width]
+        .into_iter()
+        .zip(remaining)
+    {
+        let band = thresholds.classify(value);
+        let color = palette.band(band);
+        let Some(value) = value else {
+            for y in size / 2..size / 2 + edge {
+                for x in left..left + width {
+                    pixel(x, y, color);
+                }
+            }
+            continue;
+        };
+        let height = bottom - top;
+        let fill = if value.fraction() > 0.0 {
+            (height as f64 * value.fraction()).round().max(1.0) as usize
+        } else {
+            0
+        };
+        for y in top..bottom {
+            for x in left..left + width {
+                let color = if y >= bottom - fill
+                    || (band == LimitBand::Exhausted
+                        && (x < left + edge || x >= left + width - edge))
+                {
+                    color
+                } else {
+                    palette.track
+                };
+                pixel(x, y, color);
+            }
+        }
+    }
+    pixels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widget_fits_only_a_verified_gap_and_respects_obstacles() {
+        let widget = Tokens::load().unwrap().widget;
+        for dpi in [96, 120, 144, 192] {
+            let bar = Rect {
+                left: -2000,
+                top: 0,
+                right: 0,
+                bottom: px(48, dpi),
+            };
+            let group = Rect {
+                left: -1200,
+                top: 0,
+                right: -900,
+                bottom: bar.bottom,
+            };
+            let boundary = group.right + px(8, dpi) + px(124, dpi);
+            let tray = Rect {
+                left: boundary,
+                top: 0,
+                right: 0,
+                bottom: bar.bottom,
+            };
+            let region = place_widget(&widget, dpi, bar, group, tray, &[]).unwrap();
+            assert_eq!((region.right, region.height()), (boundary, px(40, dpi)));
+            let overlap = Rect {
+                left: boundary - 1,
+                ..tray
+            };
+            let fallback = place_widget(&widget, dpi, bar, group, overlap, &[]).unwrap();
+            assert_eq!(fallback.right, group.left - px(8, dpi));
+            let search = Rect {
+                left: group.left - px(40, dpi),
+                right: group.left,
+                ..group
+            };
+            let start = Rect {
+                left: search.left - px(40, dpi),
+                right: search.left,
+                ..group
+            };
+            let fallback =
+                place_widget(&widget, dpi, bar, group, tray, &[overlap, start, search]).unwrap();
+            assert_eq!(fallback.right, start.left - px(8, dpi));
+            let blocked_left = Rect {
+                right: group.left - px(20, dpi),
+                ..bar
+            };
+            assert_eq!(
+                place_widget(&widget, dpi, bar, group, tray, &[overlap, blocked_left]),
+                None
+            );
+            assert_eq!(place_widget(&widget, dpi, bar, bar, tray, &[]), None);
+        }
+        assert_eq!(fill_length(52, None), 0);
+        assert_eq!(fill_length(52, RemainingPercent::new(0.0)), 0);
+        assert_eq!(fill_length(52, RemainingPercent::new(0.0001)), 1);
+        assert_eq!(fill_length(52, RemainingPercent::new(100.0)), 52);
+    }
+
+    #[test]
+    fn popup_scales_and_clamps_to_a_negative_monitor() {
+        let tokens = Tokens::load().unwrap();
+        let work = Rect {
+            left: -1920,
+            top: -200,
+            right: 0,
+            bottom: 840,
+        };
+        let tray = Rect {
+            left: -50,
+            top: 840,
+            right: -30,
+            bottom: 860,
+        };
+        for (dpi, width, height) in [
+            (96, 340, 332),
+            (120, 425, 415),
+            (144, 510, 498),
+            (192, 680, 664),
+        ] {
+            let placed = place_popup(
+                tray,
+                work,
+                px(tokens.popup.width, dpi),
+                px(tokens.popup.height, dpi),
+                px(8, dpi),
+            );
+            assert_eq!(
+                (placed.width(), placed.height(), placed.right),
+                (width, height, 0)
+            );
+            assert_eq!(placed.bottom, work.bottom - px(8, dpi));
+        }
+        let top_tray = Rect {
+            left: -1910,
+            top: -200,
+            right: -1890,
+            bottom: -180,
+        };
+        assert_eq!(place_popup(top_tray, work, 340, 332, 8).top, -172);
+        let tiny = Rect {
+            left: -100,
+            top: -100,
+            right: 0,
+            bottom: 0,
+        };
+        assert_eq!(place_popup(top_tray, tiny, 340, 332, 8), tiny);
+    }
+
+    #[test]
+    fn icons_are_transparent_and_distinguish_unknown_from_exhausted() {
+        let palette = Tokens::load().unwrap().themes.dark;
+        let thresholds = Thresholds::new(40, 15).unwrap();
+        for size in [16, 20, 24, 32, 48] {
+            let zero = RemainingPercent::new(0.0);
+            let full = RemainingPercent::new(100.0);
+            let mixed = icon_pixels(size, palette, thresholds, [None, zero]);
+            let empty = icon_pixels(size, palette, thresholds, [zero, zero]);
+            let full = icon_pixels(size, palette, thresholds, [full, full]);
+            assert_eq!(mixed.len(), 4 * size * size);
+            assert_eq!(&mixed[..4], &[0; 4]);
+            assert!(
+                mixed
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|pixel| pixel[3] == 255)
+                    .count()
+                    < empty
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|pixel| pixel[3] == 255)
+                        .count()
+            );
+            assert_ne!(mixed, full);
+            assert_ne!(empty, full);
+        }
+    }
+}

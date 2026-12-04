@@ -1,0 +1,11 @@
+# Instructions for Codex
+- Read README, SPEC, ARCHITECTURE, UI_SPEC, PROTOCOL, ROADMAP and TEST_PLAN before editing. Use design/tokens.json as visual source of truth.
+- Work in milestones, start M0. Report evidence, assumptions, changed files, commands, results, blockers and next steps. Maintain docs/STATUS.md and docs/DECISIONS.md.
+- Use stable Rust 2024, MSVC x64. Pin resolved dependencies with Cargo.lock. Verify API against installed CLI and crate docs; never invent methods or claim unrun tests passed.
+- Keep domain independent of Win32 and protocol. UI thread owns HWND, GDI and Direct2D resources; worker sends immutable snapshots via queue + PostMessage. Never block window procedure on I/O.
+- Isolate unsafe in platform modules; document SAFETY invariants; RAII for handles, COM, HICON, GDI selections. Never unwind across FFI. No global mutable unsynchronized state.
+- No token extraction, private HTTP endpoints, credential logging, telemetry, injection into Explorer, undocumented memory access, elevation or modification of system taskbar settings. No copying GPL reference code without explicit license decision.
+- Do not overwrite unrelated files, commit secrets, push, publish, install global dependencies or change registry without approval. Autostart is opt-in.
+- Run cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace; cargo build --release. Report platform-dependent tests separately.
+- Use mock provider and deterministic clock for tests. Keep tray fallback available. No continuous render loop. Implement only current milestone; stop at failed gates.
+- Optional parallel agents: protocol research, Win32 feasibility, UI review, tests. Assign disjoint files; lead integrates and reviews. Do not assume subagent feature exists; sequential fallback.
