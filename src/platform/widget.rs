@@ -29,7 +29,7 @@ use crate::{
 
 use super::{
     Window, colorref,
-    mouse_menu::MouseMenu,
+    mouse_menu::{MouseMenu, Target},
     taskbar::{
         Geometry, Hook, Scanner, TASKBAR_CLASS, foreground_is_fullscreen, taskbar_still_in_place,
     },
@@ -144,7 +144,7 @@ pub(super) struct Overlay {
     pub position: Option<WidgetPosition>,
     window: Window,
     _hooks: [Hook; 2],
-    mouse_menu: Option<MouseMenu>,
+    owner: HWND,
     scanner: Scanner,
     pending: bool,
     next_scan: Instant,
@@ -185,7 +185,7 @@ impl Overlay {
             position,
             window,
             _hooks: Hook::install()?,
-            mouse_menu: MouseMenu::install(owner),
+            owner,
             scanner: Scanner::start()?,
             pending: false,
             next_scan: now,
@@ -207,7 +207,6 @@ impl Overlay {
     }
 
     pub fn taskbar_changed(&mut self) {
-        self.clear_menu_target();
         let now = Instant::now();
         if self.layout_deadline.is_none() {
             self.changed = now;
@@ -257,7 +256,7 @@ impl Overlay {
     }
 
     fn hide(&mut self) {
-        self.clear_menu_target();
+        MouseMenu::set_target(None);
         self.background = None;
         if self.drawing.take().is_some() {
             // SAFETY: The widget window is still live and belongs to this UI thread.
@@ -280,36 +279,35 @@ impl Overlay {
         self.drawing.map(|drawing| drawing.region)
     }
 
-    fn menu_target(&self) -> Option<(Rect, Instant)> {
-        if self.layout_deadline.is_some() {
-            return None;
-        }
-        Some((self.anchor()?, self.geometry.as_ref()?.0 + MAX_AGE))
-    }
-
-    pub fn has_menu_target(&self, point: POINT) -> bool {
-        self.menu_target()
-            .is_some_and(|(area, _)| area.contains_point(point.x, point.y))
-    }
-
-    pub fn clear_menu_target(&self) {
-        if let Some(menu) = &self.mouse_menu {
-            menu.set_target(None);
-        }
-    }
-
-    fn update_menu_target(&self) {
-        if let Some(menu) = &self.mouse_menu {
-            menu.set_target(self.menu_target());
-        }
-    }
-
     pub fn hover_anchor(&self, popup_open: bool) -> Option<Rect> {
         self.drawing.filter(|drawing| {
             drawing.interaction == Interaction::Hover
                 || (popup_open && drawing.interaction == Interaction::Pressed)
         })?;
         self.anchor()
+    }
+
+    fn update_menu_target(&self) {
+        MouseMenu::set_target(self.drawing.zip(self.geometry.as_ref()).map(
+            |(drawing, (_, geometry))| Target {
+                owner: self.owner,
+                window: self.window.0,
+                area: drawing.region,
+                bar: geometry.bar,
+            },
+        ));
+    }
+
+    pub fn taskbar_is_dark(&self) -> Option<bool> {
+        self.background.map(|samples| {
+            samples
+                .into_iter()
+                .filter(|&sample| {
+                    contrast(sample, Rgb(255, 255, 255)) > contrast(sample, Rgb(0, 0, 0))
+                })
+                .count()
+                >= 3
+        })
     }
 
     pub fn tick(
@@ -420,6 +418,12 @@ impl Overlay {
     }
 }
 
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        MouseMenu::set_target(None);
+    }
+}
+
 struct Screen(HDC);
 
 impl Screen {
@@ -450,7 +454,7 @@ impl Drop for Memory {
     }
 }
 
-struct Object(HGDIOBJ);
+pub(super) struct Object(pub HGDIOBJ);
 
 impl Drop for Object {
     fn drop(&mut self) {
@@ -555,7 +559,6 @@ fn paint(hwnd: HWND, widget: &Widget, font: &Font, drawing: Drawing) -> Option<(
     let scale = |value| px(value, drawing.dpi) * SAMPLES;
     let sample_width = width * SAMPLES;
     let sample_height = height * SAMPLES;
-    let sample_dpi = drawing.dpi * SAMPLES as u32;
     let mut keys = (1..=16).map(|n| Rgb(1, 2, n)).filter(|color| {
         ![
             palette.text,
@@ -578,27 +581,7 @@ fn paint(hwnd: HWND, widget: &Widget, font: &Font, drawing: Drawing) -> Option<(
         if dc.0.is_invalid() {
             return None;
         }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: sample_width,
-                biHeight: -sample_height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = ptr::null_mut();
-        let dib = Object(
-            CreateDIBSection(Some(screen.0), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-                .ok()?
-                .into(),
-        );
-        if bits.is_null() {
-            return None;
-        }
+        let (dib, bits) = dib_section(screen.0, sample_width, sample_height)?;
         let _dib_selection = Selected::new(&dc, dib.0)?;
         let _pen_selection = Selected::new(&dc, GetStockObject(NULL_PEN))?;
         let clear = Object(CreateSolidBrush(colorref(key)).into());
@@ -632,68 +615,9 @@ fn paint(hwnd: HWND, widget: &Widget, font: &Font, drawing: Drawing) -> Option<(
                 diameter,
             );
         }
-        SetBkMode(dc.0, TRANSPARENT);
-        let label_font = widget_font(&dc, font, font.widget_label, sample_dpi)?;
-        let value_font = widget_font(&dc, font, font.widget_value, sample_dpi)?;
-        for (index, (label, (value, band))) in
-            ["5H", "7D"].into_iter().zip(drawing.limits).enumerate()
-        {
-            let row = 4 + index as i32 * 18;
-            let mut title = [b'0' as u16; 2];
-            title.copy_from_slice(&label.encode_utf16().collect::<Vec<_>>());
-            let mut label_box = RECT {
-                left: scale(6),
-                top: scale(row),
-                right: scale(24),
-                bottom: scale(row + 14),
-            };
-            {
-                let _selected = Selected::new(&dc, label_font.0)?;
-                SetTextColor(dc.0, colorref(palette.secondary));
-                DrawTextW(
-                    dc.0,
-                    &mut title,
-                    &mut label_box,
-                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                );
-            }
-            let digit_color = match band {
-                LimitBand::Unknown | LimitBand::Exhausted => palette.band(band),
-                _ => palette.text,
-            };
-            SetTextColor(dc.0, colorref(digit_color));
-            let mut text: Vec<_> = value_text(value, drawing.connection)
-                .encode_utf16()
-                .collect();
-            let mut value_box = RECT {
-                left: scale(84),
-                top: scale(row),
-                right: scale(118),
-                bottom: scale(row + 14),
-            };
-            let _selected = Selected::new(&dc, value_font.0)?;
-            let mut measured = SIZE::default();
-            let small;
-            let _small_selection = if GetTextExtentPoint32W(dc.0, &text, &mut measured).as_bool()
-                && measured.cx > value_box.right - value_box.left
-            {
-                small = widget_font(&dc, font, (11.0, font.widget_value.1), sample_dpi)?;
-                Some(Selected::new(&dc, small.0)?)
-            } else {
-                None
-            };
-            DrawTextW(
-                dc.0,
-                &mut text,
-                &mut value_box,
-                DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
-            );
-        }
         let _ = GdiFlush();
-        let pixels = slice::from_raw_parts_mut(
-            bits.cast::<[u8; 4]>(),
-            sample_width as usize * sample_height as usize,
-        );
+        let pixels =
+            slice::from_raw_parts_mut(bits, sample_width as usize * sample_height as usize);
         for (index, (value, band)) in drawing.limits.into_iter().enumerate() {
             let row = 8 + index as i32 * 18;
             let track = Rect {
@@ -724,8 +648,8 @@ fn paint(hwnd: HWND, widget: &Widget, font: &Font, drawing: Drawing) -> Option<(
                 pixel[3] = 255;
             }
         }
-        // Average premultiplied samples so text edges blend with the taskbar at any color.
         downsample(pixels, sample_width as usize);
+        paint_text(&dc, screen.0, drawing, font, pixels)?;
         UpdateLayeredWindow(
             hwnd,
             Some(screen.0),
@@ -750,6 +674,144 @@ fn paint(hwnd: HWND, widget: &Widget, font: &Font, drawing: Drawing) -> Option<(
         )
         .ok()?;
         Some(())
+    }
+}
+
+fn dib_section(dc: HDC, width: i32, height: i32) -> Option<(Object, *mut [u8; 4])> {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = ptr::null_mut();
+    // SAFETY: A top-down 32-bit DIB has exactly four bytes per pixel. Object owns the bitmap.
+    let dib = Object(unsafe {
+        CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            .ok()?
+            .into()
+    });
+    (!bits.is_null()).then_some((dib, bits.cast()))
+}
+
+fn paint_text(
+    dc: &Memory,
+    screen: HDC,
+    drawing: Drawing,
+    font: &Font,
+    pixels: &mut [[u8; 4]],
+) -> Option<()> {
+    let width = drawing.region.width();
+    let height = drawing.region.height();
+    let p = |dip| px(dip, drawing.dpi);
+    let palette = drawing.palette;
+    let white = Rgb(255, 255, 255);
+    let black = Rgb(0, 0, 0);
+    let dark_text = contrast(palette.text, white) > contrast(palette.text, black);
+    let (bitmap, bits) = dib_section(screen, width, height)?;
+    let _bitmap = Selected::new(dc, bitmap.0)?;
+    let label_font = widget_font(dc, font, font.widget_label, drawing.dpi)?;
+    let value_font = widget_font(dc, font, font.widget_value, drawing.dpi)?;
+    let mut layers = [(RECT::default(), palette.text); 4];
+    // SAFETY: GDI only draws to the selected mask DIB. After GdiFlush the mask and the
+    // output are distinct initialized buffers, and all selected GDI objects are restored by RAII.
+    unsafe {
+        let background = GetStockObject(if dark_text { WHITE_BRUSH } else { BLACK_BRUSH });
+        FillRect(
+            dc.0,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            HBRUSH(background.0),
+        );
+        SetBkMode(dc.0, TRANSPARENT);
+        SetTextColor(dc.0, colorref(if dark_text { black } else { white }));
+        let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        for (index, (mut label, (value, band))) in
+            [[b'5' as u16, b'H' as u16], [b'7' as u16, b'D' as u16]]
+                .into_iter()
+                .zip(drawing.limits)
+                .enumerate()
+        {
+            let top = 4 + index as i32 * 18;
+            let mut label_box = RECT {
+                left: p(6),
+                top: p(top),
+                right: p(24),
+                bottom: p(top + 14),
+            };
+            {
+                let _selected = Selected::new(dc, label_font.0)?;
+                DrawTextW(dc.0, &mut label, &mut label_box, flags);
+            }
+            let mut value_box = RECT {
+                left: p(84),
+                right: p(118),
+                ..label_box
+            };
+            let mut text: Vec<_> = value_text(value, drawing.connection)
+                .encode_utf16()
+                .collect();
+            let _selected = Selected::new(dc, value_font.0)?;
+            let mut measured = SIZE::default();
+            let compact;
+            let _compact_selection = if GetTextExtentPoint32W(dc.0, &text, &mut measured).as_bool()
+                && measured.cx > value_box.right - value_box.left
+            {
+                compact = widget_font(dc, font, (12.0, font.widget_value.1), drawing.dpi)?;
+                Some(Selected::new(dc, compact.0)?)
+            } else {
+                None
+            };
+            DrawTextW(dc.0, &mut text, &mut value_box, flags | DT_RIGHT);
+            let digit_color = match band {
+                LimitBand::Unknown | LimitBand::Exhausted => palette.band(band),
+                _ => palette.text,
+            };
+            layers[index * 2] = (label_box, palette.secondary);
+            layers[index * 2 + 1] = (value_box, digit_color);
+        }
+        let _ = GdiFlush();
+        let mask = slice::from_raw_parts(bits, (width * height) as usize);
+        for (bounds, color) in layers {
+            for y in bounds.top..bounds.bottom {
+                let source = (y * width + bounds.left) as usize;
+                // Downsampling writes into the upper-left corner of the original, strided DIB.
+                let target = (y * width * SAMPLES + bounds.left) as usize;
+                let length = (bounds.right - bounds.left) as usize;
+                for (pixel, sample) in pixels[target..target + length]
+                    .iter_mut()
+                    .zip(&mask[source..source + length])
+                {
+                    blend_mask(pixel, *sample, color, dark_text);
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn blend_mask(pixel: &mut [u8; 4], sample: [u8; 4], color: Rgb, dark_text: bool) {
+    // Average the ClearType channels into one coverage value for the transparent surface.
+    let light =
+        ((u16::from(sample[0]) + u16::from(sample[1]) + u16::from(sample[2]) + 1) / 3) as u8;
+    let coverage = if dark_text { 255 - light } else { light };
+    if coverage == 0 {
+        return;
+    }
+    let inverse = u16::from(255 - coverage);
+    let foreground = premultiplied(color, coverage);
+    for (channel, source) in pixel.iter_mut().zip(foreground) {
+        *channel = source + ((u16::from(*channel) * inverse + 127) / 255) as u8;
     }
 }
 
@@ -794,12 +856,12 @@ fn premultiplied(Rgb(r, g, b): Rgb, opacity: u8) -> [u8; 4] {
 }
 
 fn widget_font(dc: &Memory, font: &Font, (size, weight): (f32, u16), dpi: u32) -> Option<Object> {
-    let create = |family: &str| {
+    let create = |family: &str, size: i32| {
         let family = wide(family);
         // SAFETY: The family is null-terminated and lives through the GDI call.
         let font = unsafe {
             CreateFontW(
-                -px(size as i32, dpi),
+                -px(size, dpi),
                 0,
                 0,
                 0,
@@ -810,27 +872,28 @@ fn widget_font(dc: &Memory, font: &Font, (size, weight): (f32, u16), dpi: u32) -
                 DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
-                NONANTIALIASED_QUALITY,
+                CLEARTYPE_QUALITY,
                 0,
                 PCWSTR(family.as_ptr()),
             )
         };
         (!font.is_invalid()).then_some(Object(font.into()))
     };
-    if let Some(preferred) = create(&font.family) {
+    if let Some(preferred) = create(&font.widget_family, size as i32) {
         let selection = Selected::new(dc, preferred.0)?;
         let mut name = [0; 64];
         // SAFETY: The mutable buffer is bounded and the font remains selected during the call.
         let length = unsafe { GetTextFaceW(dc.0, Some(&mut name)) }.max(0) as usize;
         drop(selection);
         if length > 0
-            && String::from_utf16_lossy(&name[..length.min(name.len())]).trim_end_matches('\0')
-                == font.family
+            && String::from_utf16_lossy(&name[..length.min(name.len())])
+                .trim_end_matches('\0')
+                .eq_ignore_ascii_case(&font.widget_family)
         {
             return Some(preferred);
         }
     }
-    create(&font.fallback)
+    create(&font.fallback, size as i32 - 1)
 }
 
 #[cfg(test)]
@@ -867,6 +930,112 @@ mod tests {
         assert_eq!(pixels[1], ink);
         assert_eq!(pixels[4], clear);
         assert_eq!(pixels[5], ink);
+    }
+
+    #[test]
+    fn cleartype_mask_blends_themed_ink_without_colored_fringes() {
+        let base = [25, 25, 25, 64];
+        let mut light_ink = base;
+        let mut dark_ink = base;
+        let color = Rgb(200, 100, 50);
+        blend_mask(&mut light_ink, [255, 128, 0, 0], color, false);
+        blend_mask(&mut dark_ink, [0, 127, 255, 0], color, true);
+        assert_eq!(light_ink, [37, 62, 112, 160]);
+        assert_eq!(dark_ink, light_ink);
+        blend_mask(&mut light_ink, [0; 4], color, false);
+        assert_eq!(light_ink, dark_ink);
+    }
+
+    #[test]
+    fn dual_bar_percentages_fit_at_supported_dpi() {
+        let tokens = Tokens::load().unwrap();
+        // SAFETY: The font and DC used by this layout probe are private to this thread.
+        unsafe {
+            let dc = Memory(CreateCompatibleDC(None));
+            assert!(!dc.0.is_invalid());
+            for dpi in [96, 120, 144, 192] {
+                let font = widget_font(&dc, &tokens.font, tokens.font.widget_value, dpi).unwrap();
+                let _font = Selected::new(&dc, font.0).unwrap();
+                let mut name = [0; 64];
+                assert!(GetTextFaceW(dc.0, Some(&mut name)) > 0);
+                let face = String::from_utf16_lossy(&name);
+                let face = face.trim_end_matches('\0');
+                assert!(face == tokens.font.widget_family || face == tokens.font.fallback);
+                let mut logical = LOGFONTW::default();
+                let bytes = size_of::<LOGFONTW>() as i32;
+                assert_eq!(
+                    GetObjectW(font.0, bytes, Some((&raw mut logical).cast())),
+                    bytes
+                );
+                assert_eq!(logical.lfQuality, CLEARTYPE_QUALITY);
+                assert_eq!(logical.lfWeight, 400);
+                let size = if face == tokens.font.widget_family {
+                    13
+                } else {
+                    12
+                };
+                assert_eq!(logical.lfHeight, -px(size, dpi));
+                for label in ["100%", "<1%"] {
+                    let mut extent = SIZE::default();
+                    let text: Vec<_> = label.encode_utf16().collect();
+                    assert!(GetTextExtentPoint32W(dc.0, &text, &mut extent).as_bool());
+                    assert!(
+                        extent.cx <= px(118, dpi) - px(84, dpi),
+                        "{label} exceeds the value box at {dpi} DPI"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cleartype_text_stays_in_the_four_fields_of_the_strided_surface() {
+        let tokens = Tokens::load().unwrap();
+        // SAFETY: This offscreen DC and its temporary bitmap belong to the test thread.
+        let dc = Memory(unsafe { CreateCompatibleDC(None) });
+        assert!(!dc.0.is_invalid());
+        let width = tokens.widget.width;
+        let height = tokens.widget.height;
+        let stride = (width * SAMPLES) as usize;
+        for palette in [tokens.themes.dark, tokens.themes.light] {
+            let mut pixels = vec![[0; 4]; stride * height as usize];
+            let drawing = Drawing {
+                region: Rect {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                },
+                dpi: 96,
+                palette,
+                limits: [
+                    (RemainingPercent::new(100.0), LimitBand::Healthy),
+                    (RemainingPercent::new(0.5), LimitBand::Critical),
+                ],
+                connection: Connection::Online,
+                interaction: Interaction::Idle,
+            };
+            paint_text(&dc, dc.0, drawing, &tokens.font, &mut pixels).unwrap();
+            let mut visible = [false; 4];
+            for (y, row) in pixels.chunks_exact(stride).enumerate() {
+                for (x, _) in row.iter().enumerate().filter(|(_, pixel)| pixel[3] > 0) {
+                    let index = if (4..18).contains(&y) {
+                        0
+                    } else {
+                        assert!((22..36).contains(&y));
+                        2
+                    };
+                    let field = if (6..24).contains(&x) {
+                        0
+                    } else {
+                        assert!((84..118).contains(&x));
+                        1
+                    };
+                    visible[index + field] = true;
+                }
+            }
+            assert_eq!(visible, [true; 4]);
+        }
     }
 
     #[test]
@@ -987,5 +1156,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a visible Windows 11 taskbar and an available Dual Bar position"]
+    fn installed_widget_keeps_right_click_during_layout_recheck() {
+        use super::super::{WIDGET_CONTEXT_MENU, mouse_menu::handle_button};
+
+        let tokens = Tokens::load().unwrap();
+        let mut overlay = Overlay::new(HWND::default(), None).unwrap();
+        assert!(overlay.scanner.request());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (started, geometry) = loop {
+            match overlay.scanner.result() {
+                Ok((started, Some(geometry))) => break (started, geometry),
+                Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => panic!("no verified taskbar layout"),
+            }
+        };
+        let region = [
+            None,
+            Some(WidgetPosition::Left),
+            Some(WidgetPosition::Right),
+        ]
+        .into_iter()
+        .find_map(|position| {
+            place_widget(
+                &tokens.widget,
+                geometry.dpi,
+                geometry.bar,
+                geometry.group,
+                geometry.tray,
+                &geometry.occupied,
+                position,
+            )
+        })
+        .expect("a free Dual Bar position");
+        let drawing = Drawing {
+            region,
+            dpi: geometry.dpi,
+            palette: tokens.themes.dark,
+            limits: [(None, LimitBand::Unknown); 2],
+            connection: Connection::Online,
+            interaction: Interaction::Hover,
+        };
+        assert_eq!(
+            paint(overlay.window.0, &tokens.widget, &tokens.font, drawing),
+            Some(())
+        );
+        // SAFETY: Only the test's own overlay is shown. No desktop inputs are injected.
+        // The hook posts its test result to this thread because the owner is null.
+        unsafe {
+            let _ = ShowWindow(overlay.window.0, SW_SHOWNOACTIVATE);
+        }
+        overlay.drawing = Some(drawing);
+        overlay.geometry = Some((started, geometry));
+        overlay.update_menu_target();
+        let center = POINT {
+            x: (region.left + region.right) / 2,
+            y: (region.top + region.bottom) / 2,
+        };
+        let assert_posted = || {
+            let mut msg = MSG::default();
+            // SAFETY: The queue belongs to this thread. Only the test command is removed.
+            assert!(
+                unsafe {
+                    PeekMessageW(
+                        &mut msg,
+                        None,
+                        WIDGET_CONTEXT_MENU,
+                        WIDGET_CONTEXT_MENU,
+                        PM_REMOVE,
+                    )
+                }
+                .as_bool()
+            );
+            assert_eq!(
+                (msg.wParam.0 as i32, msg.lParam.0 as i32),
+                (center.x, center.y)
+            );
+        };
+
+        assert!(handle_button(WM_RBUTTONDOWN, center));
+        overlay.taskbar_changed();
+        assert!(handle_button(WM_RBUTTONUP, center));
+        assert_posted();
+
+        overlay.geometry.as_mut().unwrap().0 = Instant::now() - MAX_AGE;
+        assert!(overlay.anchor().is_none());
+        overlay.update_menu_target();
+        assert!(handle_button(WM_RBUTTONDOWN, center));
+        assert!(handle_button(WM_RBUTTONUP, center));
+        assert_posted();
+
+        overlay.geometry.as_mut().unwrap().1.bar.left += 1;
+        overlay.update_menu_target();
+        assert!(!handle_button(WM_RBUTTONDOWN, center));
+        overlay.hide();
+        assert!(!MouseMenu::has_target_at(HWND::default(), center));
     }
 }

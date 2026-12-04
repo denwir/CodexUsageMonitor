@@ -60,6 +60,8 @@ pub(crate) struct Font {
     pub title: (f32, u16),
     pub body: (f32, u16),
     pub caption: (f32, u16),
+    #[serde(rename = "widgetFamily")]
+    pub widget_family: String,
     #[serde(rename = "widgetLabel")]
     pub widget_label: (f32, u16),
     #[serde(rename = "widgetValue")]
@@ -72,6 +74,7 @@ pub(crate) struct Popup {
     pub width: i32,
     pub height: i32,
     pub radius: i32,
+    pub padding: i32,
     pub ring_diameter: f32,
     pub ring_stroke: f32,
 }
@@ -89,11 +92,60 @@ pub(crate) struct Widget {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Menu {
+    pub width: i32,
+    pub radius: i32,
+    pub padding: i32,
+    pub row_height: i32,
+    pub row_radius: i32,
+    pub row_inset: i32,
+    pub icon_size: i32,
+    pub icon_tile: i32,
+    pub icon_radius: i32,
+    pub icon_gap: i32,
+    pub icon_tint: f64,
+    pub accent_tint: f64,
+    pub separator: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ContextMenu {
+    pub minimum_width: i32,
+    pub row_height: i32,
+    pub separator_height: i32,
+    pub text_family: String,
+    pub text_size: i32,
+    pub icon_size: i32,
+    pub chevron_size: i32,
+    pub icon_inset: i32,
+    pub label_inset: i32,
+    pub end_inset: i32,
+    pub hover_inset: i32,
+    pub hover_radius: i32,
+    pub dark: MenuColors,
+    pub light: MenuColors,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+pub(crate) struct MenuColors {
+    pub background: Rgb,
+    pub hover: Rgb,
+    pub text: Rgb,
+    pub disabled: Rgb,
+    pub separator: Rgb,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Tokens {
     pub themes: Themes,
     pub font: Font,
     pub popup: Popup,
     pub widget: Widget,
+    pub menu: Menu,
+    pub context_menu: ContextMenu,
 }
 
 impl Tokens {
