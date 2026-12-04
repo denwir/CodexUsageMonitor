@@ -52,7 +52,7 @@ pub(crate) struct Themes {
     pub dark: Palette,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct Font {
     pub family: String,
     pub fallback: String,

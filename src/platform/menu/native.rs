@@ -194,15 +194,16 @@ fn font_face(font: &Object) -> Option<String> {
     }
 }
 
-fn resolve_font(
+pub(in crate::platform) fn resolve_font(
     [preferred, fallback]: [&str; 2],
     size: i32,
+    weight: u16,
     dpi: u32,
     quality: FONT_QUALITY,
 ) -> Result<(Object, bool)> {
     let create = |family| {
         let name = wide(family);
-        make_font_with_quality(PCWSTR(name.as_ptr()), size, 400, dpi, quality)
+        make_font_with_quality(PCWSTR(name.as_ptr()), size, weight, dpi, quality)
     };
     // GDI can return a valid font handle for a substitute face, so check the realized family.
     if let Ok(font) = create(preferred)
@@ -253,11 +254,12 @@ impl NativeMenu {
             let (body, _) = resolve_font(
                 [&tokens.text_family, &ctx.tokens.font.fallback],
                 tokens.text_size,
+                400,
                 dpi,
                 CLEARTYPE_QUALITY,
             )?;
             let (icons, fluent_icons) =
-                resolve_font(ICON_FACES, tokens.icon_size, dpi, ANTIALIASED_QUALITY)?;
+                resolve_font(ICON_FACES, tokens.icon_size, 400, dpi, ANTIALIASED_QUALITY)?;
             let icon_face = wide(if fluent_icons {
                 ICON_FACES[0]
             } else {
@@ -710,6 +712,7 @@ mod tests {
         let (font, preferred) = resolve_font(
             ["Codex Usage Monitor nonexistent test face", "Segoe UI"],
             12,
+            400,
             96,
             CLEARTYPE_QUALITY,
         )

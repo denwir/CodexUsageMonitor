@@ -521,6 +521,9 @@ impl App {
                     self.widget_dirty();
                     self.palette =
                         select_palette(&self.tokens, &self.theme, self.system_ui.as_ref());
+                    if let Some(dialog) = &self.dialog {
+                        dialog.set_palette(self.palette);
+                    }
                     self.dpi = GetDpiForWindow(self.hwnd).max(96);
                     if let Some(renderer) = &mut self.renderer {
                         renderer.reset_surface();
@@ -984,6 +987,8 @@ impl App {
                         &self.config,
                         self.config_path.as_deref(),
                         self.settings_placement.point,
+                        &self.tokens,
+                        self.palette,
                     ) {
                         Ok(dialog) => self.dialog = Some(dialog),
                         Err(error) => self.settings_error(&error.to_string()),
