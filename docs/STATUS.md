@@ -1,5 +1,13 @@
 # Статус разработки
 
+## M6 — Видимость Dual Bar в светлой теме, 4 декабря 2026
+
+Светлая палитра приложения на тёмной панели задач не проходила проверку контраста, и Dual Bar скрывался. Серый цвет неизвестных значений в светлой палитре также не достигал 4,5:1 даже на белом фоне. Dual Bar теперь пробует вторую палитру дизайн-токенов при недостаточном контрасте. Изменены `src/platform/{mod,widget}.rs`, `design/tokens.json` и `UI_SPEC.md`. [Решение D27](DECISIONS.md#d27--контраст-dual-bar-на-панели-задач)
+
+На stable Rust 1.100.1, MSVC x64, прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` и `cargo test --locked --offline --workspace` (44 теста). Тест контраста покрывает все состояния лимитов на светлом и тёмном фоне, а также смешанный фон. Отдельно прошли пять Windows-проб через `cargo test --locked --offline installed_ -- --ignored --test-threads=1 --nocapture`. Ручное переключение темы в окне настроек остаётся в матрице приёмки.
+
+В `target/release` Windows отказала в замене существующего EXE. Успешно выполнена сборка `cargo build --locked --offline --release --target-dir target/dual-bar-contrast`. Запуск нового EXE с `config.example.toml` вывел демонстрационные 5H 72% и 7D 38%.
+
 ## M6 — Шрифт процентов Dual Bar, 4 декабря 2026
 
 Проценты используют Segoe UI Variable Text при 13 DIP и весе 400, как в BatteryHub v2.5 по умолчанию. Метки 5H/7D используют ту же гарнитуру при 10 DIP и весе 500. ClearType рисуется в целевом разрешении и преобразуется в маску для прозрачного окна. Изменены `src/platform/widget.rs`, `src/ui/mod.rs`, `design/tokens.json` и UI_SPEC. [Решение D26](DECISIONS.md#d26--шрифт-процентов-dual-bar)

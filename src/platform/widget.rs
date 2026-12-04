@@ -24,7 +24,7 @@ use crate::{
         state::Connection,
         usage::{LimitBand, RemainingPercent},
     },
-    ui::{Font, Palette, Rect, Rgb, Widget, fill_length, place_widget, px},
+    ui::{Font, Palette, Rect, Rgb, Themes, Tokens, Widget, fill_length, place_widget, px},
 };
 
 use super::{
@@ -312,8 +312,7 @@ impl Overlay {
 
     pub fn tick(
         &mut self,
-        widget: &Widget,
-        font: &Font,
+        tokens: &Tokens,
         palette: Palette,
         limits: [(Option<RemainingPercent>, LimitBand); 2],
         connection: Connection,
@@ -356,7 +355,7 @@ impl Overlay {
                 return None;
             }
             let region = place_widget(
-                widget,
+                &tokens.widget,
                 g.dpi,
                 g.bar,
                 g.group,
@@ -373,14 +372,15 @@ impl Overlay {
                 interaction: pointer(region),
             })
         });
-        if self.drawing == candidate {
+        // Palette changes invalidate the surface. Reuse the resolved palette while the frame is unchanged.
+        if self.drawing.map(|old| Drawing { palette, ..old }) == candidate {
             if rechecked || keep_drawing {
                 self.restore_above_taskbar();
             }
             self.update_menu_target();
             return;
         }
-        let Some(candidate) = candidate else {
+        let Some(mut candidate) = candidate else {
             self.hide();
             return;
         };
@@ -389,11 +389,15 @@ impl Overlay {
             self.hide();
             self.background = taskbar_background(candidate.region);
         }
-        if !self
+        let Some(palette) = self
             .background
-            .is_some_and(|background| readable(candidate, background))
-            || paint(self.window.0, widget, font, candidate).is_none()
-        {
+            .and_then(|background| readable_palette(candidate, background, &tokens.themes))
+        else {
+            self.hide();
+            return;
+        };
+        candidate.palette = palette;
+        if paint(self.window.0, &tokens.widget, &tokens.font, candidate).is_none() {
             self.hide();
             return;
         }
@@ -512,6 +516,20 @@ fn taskbar_background(region: Rect) -> Option<[Rgb; 5]> {
         }
         Some(samples)
     }
+}
+
+fn readable_palette(drawing: Drawing, samples: [Rgb; 5], themes: &Themes) -> Option<Palette> {
+    if readable(drawing, samples) {
+        return Some(drawing.palette);
+    }
+    let palette = if drawing.palette == themes.light {
+        themes.dark
+    } else if drawing.palette == themes.dark {
+        themes.light
+    } else {
+        return None;
+    };
+    readable(Drawing { palette, ..drawing }, samples).then_some(palette)
 }
 
 fn readable(drawing: Drawing, samples: [Rgb; 5]) -> bool {
@@ -899,7 +917,45 @@ fn widget_font(dc: &Memory, font: &Font, (size, weight): (f32, u16), dpi: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::Tokens;
+
+    #[test]
+    fn widget_palette_preserves_contrast_on_the_sampled_taskbar() {
+        let tokens = Tokens::load().unwrap();
+        let themes = &tokens.themes;
+        let light = [Rgb(243, 243, 243); 5];
+        let dark = [Rgb(32, 32, 32); 5];
+        for band in [
+            LimitBand::Healthy,
+            LimitBand::Warning,
+            LimitBand::Critical,
+            LimitBand::Exhausted,
+            LimitBand::Unknown,
+        ] {
+            let mut drawing = Drawing {
+                region: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 124,
+                    bottom: 40,
+                },
+                dpi: 96,
+                palette: themes.light,
+                limits: [(None, band); 2],
+                connection: Connection::Online,
+                interaction: Interaction::Idle,
+            };
+            assert!(readable_palette(drawing, dark, themes) == Some(themes.dark));
+            assert!(readable_palette(drawing, light, themes) == Some(themes.light));
+            drawing.palette = themes.dark;
+            assert!(readable_palette(drawing, light, themes) == Some(themes.light));
+            assert!(readable_palette(drawing, dark, themes) == Some(themes.dark));
+            let mut mixed = light;
+            mixed[0] = dark[0];
+            assert!(readable_palette(drawing, mixed, themes).is_none());
+            drawing.palette.text = Rgb(1, 2, 3);
+            assert!(readable_palette(drawing, dark, themes).is_none());
+        }
+    }
 
     #[test]
     fn hover_waits_and_allows_crossing_to_the_popup() {
