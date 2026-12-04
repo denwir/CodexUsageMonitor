@@ -9,3 +9,10 @@
 - Run cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace; cargo build --release. Report platform-dependent tests separately.
 - Use mock provider and deterministic clock for tests. Keep tray fallback available. No continuous render loop. Implement only current milestone; stop at failed gates.
 - Optional parallel agents: protocol research, Win32 feasibility, UI review, tests. Assign disjoint files; lead integrates and reviews. Do not assume subagent feature exists; sequential fallback.
+
+## CI/CD rules
+- Before opening a PR, run cargo fmt --all -- --check, cargo clippy --locked --all-targets --all-features -- -D warnings, cargo test --locked --all-features and cargo build --locked --release on Windows x64 MSVC where available.
+- Require green Windows Quality Gate and Rust Security Audit before merge. Report actual check status and never suppress failures or weaken gates to obtain a green build.
+- CI uses mock data and fixtures only; never use real Codex credentials, tokens or live account requests. GUI/taskbar and authenticated CLI tests remain manual on Windows 11.
+- Do not merge PRs, publish releases or create release tags without explicit approval. Match release tags to Cargo.toml version and keep Cargo.lock synchronized.
+- Review dependency and workflow updates; prefer immutable full commit SHA pins for third-party actions. Report any checks not executed.
