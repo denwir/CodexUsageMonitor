@@ -38,7 +38,7 @@ jobs:
         run: cargo build --locked --release
       - name: Mock smoke test
         run: .\target\release\codex-usage-monitor.exe config.example.toml
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: CodexUsageMonitor-windows-x64
           path: target/release/codex-usage-monitor.exe
