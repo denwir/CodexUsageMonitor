@@ -9,7 +9,11 @@ use windows::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
         UI::{
-            Controls::{DRAWITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_FOCUS, ODS_SELECTED, ODT_COMBOBOX},
+            Controls::{
+                DRAWITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_FOCUS, ODS_SELECTED, ODT_COMBOBOX,
+                SetScrollInfo, ShowScrollBar,
+            },
+            HiDpi::GetSystemMetricsForDpi,
             Input::KeyboardAndMouse::GetFocus,
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
@@ -21,7 +25,10 @@ use windows::{
 use crate::ui::{Font, Palette, Rgb, Tokens, px};
 
 use super::super::{colorref, menu::native::resolve_font, widget::Object};
-use super::{APPLY, PANELS, WIDTH};
+use super::{APPLY, FORM_HEIGHT, HEIGHT, PANELS, WIDTH, fit_window};
+
+const REVEAL_FOCUSED: u32 = WM_APP + 1;
+const SCROLL_AXES: [SCROLLBAR_CONSTANTS; 2] = [SB_HORZ, SB_VERT];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -51,6 +58,9 @@ pub(super) struct Appearance {
     fonts: RefCell<[Object; 4]>,
     edit_brush: RefCell<Object>,
     controls: Vec<Control>,
+    viewport: HWND,
+    pub(super) form: HWND,
+    offset: Cell<[i32; 2]>,
     card_radius: i32,
     radius: i32,
 }
@@ -61,6 +71,8 @@ impl Appearance {
         palette: Palette,
         dpi: u32,
         controls: Vec<Control>,
+        viewport: HWND,
+        form: HWND,
     ) -> Result<Self> {
         Ok(Self {
             palette: Cell::new(palette),
@@ -71,6 +83,9 @@ impl Appearance {
             fonts: RefCell::new(fonts(&tokens.font, dpi)?),
             edit_brush: RefCell::new(brush(palette.control)?),
             controls,
+            viewport,
+            form,
+            offset: Cell::new([0; 2]),
             card_radius: tokens.menu.row_radius,
             radius: tokens.widget.radius,
         })
@@ -79,18 +94,22 @@ impl Appearance {
     pub fn attach(&self, hwnd: HWND) -> Result<()> {
         // SAFETY: The boxed appearance outlives the parent and its child windows.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, self as *const Self as isize);
+            for window in [hwnd, self.viewport, self.form] {
+                SetWindowLongPtrW(window, GWLP_USERDATA, self as *const Self as isize);
+            }
             for control in &self.controls {
-                if matches!(control.kind, Kind::Combo | Kind::Check | Kind::Button)
-                    && !SetWindowSubclass(control.handle, Some(control_proc), 1, hwnd.0 as usize)
-                        .as_bool()
+                if matches!(
+                    control.kind,
+                    Kind::Combo | Kind::Edit | Kind::Check | Kind::Button
+                ) && !SetWindowSubclass(control.handle, Some(control_proc), 1, hwnd.0 as usize)
+                    .as_bool()
                 {
                     return Err(Error::from_thread());
                 }
             }
         }
         self.caption(hwnd);
-        self.layout(&self.fonts.borrow(), self.dpi.get())?;
+        self.layout(hwnd, &self.fonts.borrow())?;
         Ok(())
     }
 
@@ -131,12 +150,49 @@ impl Appearance {
         }
     }
 
-    fn layout(&self, fonts: &[Object; 4], dpi: u32) -> Result<()> {
+    fn layout(&self, hwnd: HWND, fonts: &[Object; 4]) -> Result<()> {
+        let dpi = self.dpi.get();
         let mut result = Ok(());
         // SAFETY: Each HWND is a live child. Font handles remain owned by the dialog.
         unsafe {
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client)?;
+            let form_height = px(FORM_HEIGHT, dpi);
+            let footer_offset = client.bottom - px(HEIGHT, dpi);
+            let viewport_height = (form_height + footer_offset).max(0);
+            SetWindowPos(
+                self.viewport,
+                None,
+                0,
+                0,
+                client.right,
+                viewport_height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+            let vertical_width = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+            let horizontal_height = GetSystemMetricsForDpi(SM_CYHSCROLL, dpi);
+            let [horizontal, vertical] = scrollbars(
+                [client.right, viewport_height],
+                [px(WIDTH, dpi), form_height],
+                [vertical_width, horizontal_height],
+            );
+            let _ = ShowScrollBar(self.viewport, SB_HORZ, horizontal);
+            let _ = ShowScrollBar(self.viewport, SB_VERT, vertical);
+            self.scroll_to(self.offset.get())?;
             for control in &self.controls {
                 let mut rect = scaled(control.bounds, dpi);
+                if control.bounds[1] >= FORM_HEIGHT {
+                    let horizontal_offset = client.right - px(WIDTH, dpi);
+                    if control.kind == Kind::Button {
+                        let _ = OffsetRect(&mut rect, horizontal_offset, footer_offset);
+                    } else {
+                        let _ = OffsetRect(&mut rect, 0, footer_offset);
+                        rect.right = rect
+                            .right
+                            .min(px(396, dpi) + horizontal_offset)
+                            .max(rect.left);
+                    }
+                }
                 let font = match control.kind {
                     Kind::Title => &fonts[0],
                     Kind::Section => &fonts[1],
@@ -178,24 +234,136 @@ impl Appearance {
     }
 
     fn dpi_changed(&self, hwnd: HWND, dpi: u32, suggested: RECT) {
-        if let Ok(next) = fonts(&self.font_tokens, dpi) {
-            self.dpi.set(dpi);
-            let _ = self.layout(&next, dpi);
-            self.fonts.replace(next);
-        }
         // SAFETY: USER32 supplied this suggested rectangle for the live dialog.
         unsafe {
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let bounds = if GetMonitorInfoW(
+                MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            )
+            .as_bool()
+            {
+                fit_window(
+                    monitor.rcWork,
+                    dpi,
+                    Some(POINT {
+                        x: suggested.left,
+                        y: suggested.top,
+                    }),
+                )
+                .unwrap_or(suggested)
+            } else {
+                suggested
+            };
             let _ = SetWindowPos(
                 hwnd,
                 None,
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            if let Ok(next) = fonts(&self.font_tokens, dpi) {
+                self.dpi.set(dpi);
+                let _ = self.layout(hwnd, &next);
+                self.fonts.replace(next);
+            }
             let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
+    }
+
+    fn page(&self) -> Result<[i32; 2]> {
+        let mut client = RECT::default();
+        // SAFETY: The viewport belongs to the dialog and client is writable.
+        unsafe { GetClientRect(self.viewport, &mut client)? };
+        Ok([client.right, client.bottom])
+    }
+
+    fn scroll_to(&self, requested: [i32; 2]) -> Result<()> {
+        let dpi = self.dpi.get();
+        let content = [px(WIDTH, dpi), px(FORM_HEIGHT, dpi)];
+        let page = self.page()?;
+        let offset = std::array::from_fn(|i| requested[i].clamp(0, (content[i] - page[i]).max(0)));
+        // SAFETY: The ranges are copied synchronously and the form is a clipped child of the viewport.
+        unsafe {
+            for (i, bar) in SCROLL_AXES.into_iter().enumerate() {
+                SetScrollInfo(
+                    self.viewport,
+                    bar,
+                    &SCROLLINFO {
+                        cbSize: size_of::<SCROLLINFO>() as u32,
+                        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                        nMax: content[i] - 1,
+                        nPage: page[i] as u32,
+                        nPos: offset[i],
+                        ..Default::default()
+                    },
+                    true,
+                );
+            }
+            SetWindowPos(
+                self.form,
+                None,
+                -offset[0],
+                -offset[1],
+                content[0],
+                content[1],
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
+        self.offset.set(offset);
+        Ok(())
+    }
+
+    fn scroll(&self, axis: usize, code: i32) -> Option<()> {
+        let mut offset = self.offset.get();
+        let line = px(24, self.dpi.get());
+        let page = self.page().ok()?[axis];
+        let target = match SCROLLBAR_COMMAND(code) {
+            SB_LINEUP => offset[axis] - line,
+            SB_LINEDOWN => offset[axis] + line,
+            SB_PAGEUP => offset[axis] - page,
+            SB_PAGEDOWN => offset[axis] + page,
+            SB_TOP => 0,
+            SB_BOTTOM => i32::MAX,
+            SB_THUMBTRACK | SB_THUMBPOSITION => {
+                let mut info = SCROLLINFO {
+                    cbSize: size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_TRACKPOS,
+                    ..Default::default()
+                };
+                // SAFETY: The viewport is live and thumb information is copied into info.
+                unsafe { GetScrollInfo(self.viewport, SCROLL_AXES[axis], &mut info).ok()? };
+                info.nTrackPos
+            }
+            _ => return None,
+        };
+        offset[axis] = target;
+        self.scroll_to(offset).ok()
+    }
+
+    fn reveal_focused(&self) -> Option<()> {
+        // SAFETY: Read the focus of the current UI thread.
+        let focused = unsafe { GetFocus() };
+        let control = self
+            .controls
+            .iter()
+            .find(|c| c.handle == focused && c.bounds[1] < FORM_HEIGHT)?;
+        let rect = scaled(control.bounds, self.dpi.get());
+        let page = self.page().ok()?;
+        let old = self.offset.get();
+        let offset = [
+            visible_offset(old[0], page[0], rect.left, rect.right),
+            visible_offset(old[1], page[1], rect.top, rect.bottom),
+        ];
+        if offset != old {
+            self.scroll_to(offset).ok()?;
+        }
+        Some(())
     }
 
     fn action_text(&self) -> Rgb {
@@ -224,6 +392,22 @@ impl Appearance {
                 return;
             };
             painter.fill(client, palette.window);
+            if hwnd == self.viewport {
+                return;
+            }
+            if hwnd != self.form {
+                let y = client.bottom - (px(HEIGHT, dpi) - px(FORM_HEIGHT, dpi));
+                painter.fill(
+                    RECT {
+                        left: px(16, dpi),
+                        top: y,
+                        right: client.right - px(16, dpi),
+                        bottom: y + px(1, dpi),
+                    },
+                    palette.border,
+                );
+                return;
+            }
             for bounds in PANELS {
                 painter.frame(
                     scaled(bounds, dpi),
@@ -232,7 +416,6 @@ impl Appearance {
                     px(self.card_radius, dpi),
                 );
             }
-            painter.fill(scaled([16, 419, WIDTH - 32, 1], dpi), palette.border);
             let focused = GetFocus();
             for control in self
                 .controls
@@ -449,6 +632,19 @@ fn scaled([x, y, w, h]: [i32; 4], dpi: u32) -> RECT {
     }
 }
 
+fn scrollbars(viewport: [i32; 2], content: [i32; 2], bar: [i32; 2]) -> [bool; 2] {
+    let vertical = content[1] > viewport[1];
+    let horizontal = content[0] > viewport[0] - if vertical { bar[0] } else { 0 };
+    [
+        horizontal,
+        vertical || (horizontal && content[1] > viewport[1] - bar[1]),
+    ]
+}
+
+fn visible_offset(offset: i32, page: i32, start: i32, end: i32) -> i32 {
+    offset.clamp((end - page).min(start), start)
+}
+
 unsafe fn combo_text(hwnd: HWND, index: usize) -> Vec<u16> {
     // SAFETY: The combo owns these strings (CBS_HASSTRINGS). Both messages are synchronous.
     unsafe {
@@ -599,6 +795,21 @@ pub(super) unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     );
                     Some(LRESULT(0))
                 }
+                WM_HSCROLL | WM_VSCROLL if hwnd == state.viewport => {
+                    let _ = state.scroll(usize::from(msg == WM_VSCROLL), (wp.0 & 0xffff) as i32);
+                    Some(LRESULT(0))
+                }
+                WM_MOUSEWHEEL => {
+                    let mut offset = state.offset.get();
+                    let delta = (wp.0 >> 16) as i16 as i32;
+                    offset[1] -= delta * px(48, state.dpi.get()) / WHEEL_DELTA as i32;
+                    let _ = state.scroll_to(offset);
+                    Some(LRESULT(0))
+                }
+                REVEAL_FOCUSED => {
+                    let _ = state.reveal_focused();
+                    Some(LRESULT(0))
+                }
                 WM_COMMAND if matches!((wp.0 >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     None
@@ -636,6 +847,9 @@ unsafe extern "system" fn control_proc(
                     .controls
                     .iter()
                     .find(|control| control.handle == hwnd)?;
+                if control.kind == Kind::Edit {
+                    return None;
+                }
                 if msg == WM_ERASEBKGND {
                     return Some(LRESULT(1));
                 }
@@ -656,6 +870,14 @@ unsafe extern "system" fn control_proc(
             }
         }
         let value = DefSubclassProc(hwnd, msg, wp, lp);
+        if msg == WM_SETFOCUS {
+            let _ = PostMessageW(
+                Some(HWND(parent as *mut _)),
+                REVEAL_FOCUSED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
         if matches!(
             msg,
             WM_SETFOCUS
@@ -677,9 +899,25 @@ mod tests {
     use super::*;
     use crate::{
         config::Config,
-        platform::settings::{Dialog, HEIGHT, MODE, NOTIFICATIONS},
+        platform::settings::{Dialog, HEIGHT, MODE, NOTIFICATIONS, THEME},
     };
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+
+    #[test]
+    fn compact_settings_scroll_only_on_the_axes_that_need_it() {
+        assert_eq!(
+            scrollbars([1240, 838], [1240, 838], [34, 34]),
+            [false, false]
+        );
+        assert_eq!(scrollbars([1240, 640], [1240, 838], [34, 34]), [true, true]);
+        assert_eq!(
+            scrollbars([1280, 640], [1240, 838], [34, 34]),
+            [false, true]
+        );
+        assert_eq!(visible_offset(0, 606, 682, 780), 174);
+        assert_eq!(visible_offset(174, 606, 40, 100), 40);
+        assert_eq!(visible_offset(40, 606, 200, 300), 40);
+    }
 
     #[test]
     #[ignore = "requires the interactive Windows desktop"]
@@ -698,9 +936,16 @@ mod tests {
         let hwnd = dialog.hwnd();
         // SAFETY: All HWNDs, the bitmap and the memory DC are local to this UI thread.
         unsafe {
-            let mode = GetDlgItem(Some(hwnd), MODE as i32).unwrap();
-            let check = GetDlgItem(Some(hwnd), NOTIFICATIONS as i32).unwrap();
+            let mode = GetDlgItem(Some(dialog.appearance.form), MODE as i32).unwrap();
+            let check = GetDlgItem(Some(dialog.appearance.form), NOTIFICATIONS as i32).unwrap();
             let save = GetDlgItem(Some(hwnd), APPLY as i32).unwrap();
+            let theme = GetDlgItem(Some(dialog.appearance.form), THEME as i32).unwrap();
+            let mut tab = save;
+            let reaches_form = (0..dialog.appearance.controls.len()).any(|_| {
+                tab = GetNextDlgTabItem(hwnd, Some(tab), false).unwrap();
+                tab == theme
+            });
+            assert!(reaches_form);
             SendMessageW(check, BM_CLICK, None, None);
             assert_ne!(
                 dialog.read(&config).unwrap().general.notifications,
@@ -729,12 +974,11 @@ mod tests {
                     Some(WPARAM(dpi as usize)),
                     Some(LPARAM((&rect as *const RECT) as isize)),
                 );
-                let mut client = RECT::default();
-                GetClientRect(hwnd, &mut client).unwrap();
-                assert_eq!(
-                    (client.right, client.bottom),
-                    (px(WIDTH, dpi), px(HEIGHT, dpi))
-                );
+                let mut footer = RECT::default();
+                GetWindowRect(save, &mut footer).unwrap();
+                let mut settings = RECT::default();
+                GetWindowRect(hwnd, &mut settings).unwrap();
+                assert!(footer.bottom <= settings.bottom && footer.right <= settings.right);
                 for control in &dialog.appearance.controls {
                     let font = SendMessageW(control.handle, WM_GETFONT, None, None);
                     let mut log = LOGFONTW::default();
@@ -758,6 +1002,40 @@ mod tests {
                     );
                 }
             }
+
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                1024,
+                720,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            let appearance = &dialog.appearance;
+            appearance.layout(hwnd, &appearance.fonts.borrow()).unwrap();
+            let mut footer = RECT::default();
+            GetWindowRect(save, &mut footer).unwrap();
+            let mut viewport = RECT::default();
+            GetWindowRect(appearance.viewport, &mut viewport).unwrap();
+            assert!(footer.top >= viewport.bottom);
+            assert!(appearance.page().unwrap()[1] < px(FORM_HEIGHT, 192));
+            let style = GetWindowLongPtrW(appearance.viewport, GWL_STYLE) as u32;
+            assert_eq!(
+                style & (WS_VSCROLL | WS_HSCROLL).0,
+                (WS_VSCROLL | WS_HSCROLL).0
+            );
+            SendMessageW(
+                appearance.viewport,
+                WM_VSCROLL,
+                Some(WPARAM(SB_BOTTOM.0 as usize)),
+                None,
+            );
+            let mut scrolled_footer = RECT::default();
+            GetWindowRect(save, &mut scrolled_footer).unwrap();
+            assert!(appearance.offset.get()[1] > 0);
+            assert_eq!(footer, scrolled_footer);
 
             let screen = GetDC(None);
             assert!(!screen.is_invalid());
