@@ -72,6 +72,8 @@ const WIDGET_FOREGROUND: u32 = WM_APP + 7;
 const WIDGET_CONTEXT_MENU: u32 = WM_APP + 8;
 const SURFACE_ACTION: u32 = WM_APP + 9;
 const SHOW_CONTEXT_MENU: u32 = WM_APP + 10;
+const TRAY_UNAVAILABLE: u32 = WM_APP + 11;
+const TRAY_WARNING_ATTEMPTS: u8 = 10;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY; // ShellAPI.h macro
 const OPEN: usize = 1001;
 const REFRESH: usize = 1002;
@@ -237,6 +239,7 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             system_ui,
             created,
             tray: Tray::new(hwnd, CALLBACK),
+            tray_retry: Some(TRAY_WARNING_ATTEMPTS),
             live: Live::start(hwnd, config.provider.clone())
                 .map_err(|error| Error::new(E_FAIL, error.to_string()))?,
             update: ProviderUpdate::default(),
@@ -257,12 +260,12 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             crossings: Crossings::default(),
             overlay: None,
         });
-        app.borrow_mut().update_tray(true)?;
         if SetTimer(Some(hwnd), AGE_TIMER, 1000, None) == 0 {
             return Err(Error::from_thread());
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const app as isize);
         let _attachment = Attachment(hwnd);
+        app.borrow_mut().try_register_tray();
         app.borrow_mut().configure_widget();
         let result = message_loop(hwnd, &app);
         app.borrow_mut().close_settings();
@@ -299,6 +302,26 @@ unsafe fn message_loop(hwnd: HWND, state: &RefCell<App>) -> Result<()> {
             }
             if message.hwnd == hwnd {
                 match message.message {
+                    TRAY_UNAVAILABLE => {
+                        let app = state.borrow();
+                        let warning = app.tray_retry == Some(0);
+                        let locale = app.locale;
+                        drop(app);
+                        if warning {
+                            let text = wide(local(
+                                &locale,
+                                "Значок Codex Usage недоступен. Приложение продолжит попытки восстановления.",
+                                "The Codex Usage tray icon is unavailable. The app will keep trying to restore it.",
+                            ));
+                            MessageBoxW(
+                                Some(hwnd),
+                                PCWSTR(text.as_ptr()),
+                                w!("Codex Usage"),
+                                MB_OK | MB_ICONWARNING,
+                            );
+                        }
+                        continue;
+                    }
                     SAVE_SETTINGS => {
                         state.borrow_mut().start_save();
                         continue;
@@ -419,6 +442,7 @@ struct App {
     system_ui: Option<UISettings>,
     created: u32,
     tray: Tray,
+    tray_retry: Option<u8>,
     live: Live,
     update: ProviderUpdate,
     provider_revision: u64,
@@ -447,7 +471,8 @@ impl App {
             match message {
                 message if message == self.created => {
                     self.configure_widget();
-                    self.update_tray(true).ok()?;
+                    self.tray_retry = Some(TRAY_WARNING_ATTEMPTS);
+                    self.try_register_tray();
                 }
                 CALLBACK => {
                     let code = (lparam.0 as u32) & 0xFFFF;
@@ -475,6 +500,9 @@ impl App {
                 WM_CLOSE => self.hide(),
                 USAGE_CHANGED => self.sync_usage(),
                 WM_TIMER if wparam.0 == AGE_TIMER => {
+                    if self.tray_retry.is_some() {
+                        self.try_register_tray();
+                    }
                     self.sync_usage();
                     self.refresh_if_due();
                     if self.showing {
@@ -588,7 +616,21 @@ impl App {
         }
     }
 
+    fn try_register_tray(&mut self) {
+        let registered = self.update_tray(true).is_ok();
+        if tray_registration_result(&mut self.tray_retry, registered) {
+            // SAFETY: Post a payload-free message to the owning loop, which shows the warning
+            // after the window procedure releases its mutable borrow.
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), TRAY_UNAVAILABLE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     fn update_tray(&mut self, add: bool) -> Result<()> {
+        if !add && self.tray_retry.is_some() {
+            return Ok(());
+        }
         // SAFETY: GetSystemMetricsForDpi has no pointer parameters.
         let system_size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, self.dpi) };
         let size = [16_i32, 20, 24, 32, 48]
@@ -1431,6 +1473,16 @@ fn usage_view<'a>(
     )
 }
 
+fn tray_registration_result(retry: &mut Option<u8>, registered: bool) -> bool {
+    if registered {
+        *retry = None;
+        return false;
+    }
+    let remaining = retry.unwrap_or(TRAY_WARNING_ATTEMPTS);
+    *retry = Some(remaining.saturating_sub(1));
+    remaining == 1
+}
+
 pub(super) fn value_text(value: Option<RemainingPercent>, connection: Connection) -> String {
     value.map_or_else(
         || {
@@ -1554,4 +1606,22 @@ fn wide(text: &str) -> Vec<u16> {
 
 fn colorref(Rgb(r, g, b): Rgb) -> COLORREF {
     COLORREF(u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_registration_warns_once_and_can_still_recover() {
+        let mut retry = Some(TRAY_WARNING_ATTEMPTS);
+        for _ in 1..TRAY_WARNING_ATTEMPTS {
+            assert!(!tray_registration_result(&mut retry, false));
+        }
+        assert!(tray_registration_result(&mut retry, false));
+        assert!(!tray_registration_result(&mut retry, false));
+        assert_eq!(retry, Some(0));
+        assert!(!tray_registration_result(&mut retry, true));
+        assert_eq!(retry, None);
+    }
 }
