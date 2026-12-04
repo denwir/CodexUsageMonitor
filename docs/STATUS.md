@@ -8,6 +8,14 @@
 
 В `target/release` Windows отказала в замене существующего EXE. Успешно выполнена сборка `cargo build --locked --offline --release --target-dir target/dual-bar-contrast`. Запуск нового EXE с `config.example.toml` вывел демонстрационные 5H 72% и 7D 38%.
 
+## M6 — Скриншоты README, 4 декабря 2026
+
+В README добавлены снимки Dual Bar на панели задач Windows 11 и открытой панели подробностей. PNG находятся в `docs/screenshots/`. Снимки сделаны при 96 DPI из сборки `55f85ee` в отдельном экземпляре с синтетическим провайдером и демонстрационными остатками 73% и 56%. Проверены относительные ссылки, размеры и читаемость обеих картинок.
+
+На ветке подготовки снимков прошли `git diff --check`, `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`, `cargo test --locked --offline --workspace --quiet` (44 теста), шесть отдельных Windows-проб через `cargo test --locked --offline installed_ -- --ignored --test-threads=1 --quiet` и `cargo build --locked --offline --release --target-dir target/readme-capture/build`.
+
+На отдельной ветке от `main` повторно прошли форматирование, Clippy со всеми целями и фичами, 44 теста, пять отдельных Windows-проб и release-сборка с демонстрационным запуском.
+
 ## M6 — Шрифт процентов Dual Bar, 4 декабря 2026
 
 Проценты используют Segoe UI Variable Text при 13 DIP и весе 400, как в BatteryHub v2.5 по умолчанию. Метки 5H/7D используют ту же гарнитуру при 10 DIP и весе 500. ClearType рисуется в целевом разрешении и преобразуется в маску для прозрачного окна. Изменены `src/platform/widget.rs`, `src/ui/mod.rs`, `design/tokens.json` и UI_SPEC. [Решение D26](DECISIONS.md#d26--шрифт-процентов-dual-bar)
