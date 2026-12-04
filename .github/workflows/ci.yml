@@ -1,0 +1,46 @@
+name: CI
+on:
+  push:
+    branches: [main, 'ci/setup-github-actions']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+jobs:
+  windows-ci:
+    name: Windows Quality Gate
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Setup Rust
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Tests
+        run: cargo test --locked --all-features
+      - name: Release build
+        run: cargo build --locked --release
+      - name: Mock smoke test
+        run: .\target\release\codex-usage-monitor.exe config.example.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodexUsageMonitor-windows-x64
+          path: target/release/codex-usage-monitor.exe
+          if-no-files-found: error
+          retention-days: 7
