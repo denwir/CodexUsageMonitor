@@ -1,8 +1,8 @@
-use std::env;
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+use std::{env, ffi::OsStr};
 
 use serde_json::json;
 use tokio::io::BufReader;
@@ -21,6 +21,8 @@ use super::protocol::{self, Account, Wire};
 
 const EVENT_COOLDOWN: Duration = Duration::from_secs(5);
 const CHILD_GRACE: Duration = Duration::from_millis(750);
+const NPM_CODEX_VENDOR: &str =
+    "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderError {
@@ -136,15 +138,21 @@ fn find_executable(configured: Option<&Path>) -> Result<PathBuf, ProviderError> 
             .filter(|path| path.is_file())
             .ok_or(ProviderError::ExecutableNotFound);
     }
-    let paths = env::var_os("PATH").unwrap_or_default();
-    env::split_paths(&paths)
+    find_on_path(&env::var_os("PATH").unwrap_or_default()).ok_or(ProviderError::ExecutableNotFound)
+}
+
+fn find_on_path(paths: &OsStr) -> Option<PathBuf> {
+    env::split_paths(paths)
         .filter(|directory| directory.is_absolute())
-        .flat_map(|directory| [
-            directory.join("codex.exe"),
-            directory.join("node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex/codex.exe"),
-        ])
+        .flat_map(|directory| {
+            let vendor = directory.join(NPM_CODEX_VENDOR);
+            [
+                directory.join("codex.exe"),
+                vendor.join("bin/codex.exe"),
+                vendor.join("codex/codex.exe"),
+            ]
+        })
         .find(|path| path.is_file())
-        .ok_or(ProviderError::ExecutableNotFound)
 }
 
 struct Session {
@@ -248,31 +256,23 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
                 tokio::select! {
                     biased;
                     _ = &mut self.stopped => break 'work,
-                    _ = &mut next_poll => {
-                        let _ = self.requests.try_recv();
-                        continue 'work;
-                    },
-                    request = self.requests.recv() => {
-                        if request.is_some() && failures == 0 {
-                            continue 'work;
-                        }
-                    },
                     message = async {
                         match session.as_mut() {
                             Some(active) => active.wire.receive().await,
                             None => std::future::pending().await,
                         }
                     } => match message {
-                        Ok(message) => match protocol::notification(&message) {
-                            Some("account/updated") => {
-                                account_key = None;
-                                update.clear_account();
+                        Ok(message) if protocol::account_changed(&message) => {
+                            account_key = None;
+                            update.clear_account();
+                            continue 'work;
+                        },
+                        Ok(message) => {
+                            if protocol::notification(&message) == Some("account/rateLimits/updated")
+                                && completed.elapsed() >= EVENT_COOLDOWN
+                            {
                                 continue 'work;
-                            },
-                            Some("account/rateLimits/updated") if completed.elapsed() >= EVENT_COOLDOWN => {
-                                continue 'work;
-                            },
-                            _ => {},
+                            }
                         },
                         Err(error) => {
                             if !account_key.as_ref().is_some_and(Account::identifiable) {
@@ -285,6 +285,15 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
                             if let Some(owned) = session.take() {
                                 owned.shutdown().await;
                             }
+                        }
+                    },
+                    _ = &mut next_poll => {
+                        let _ = self.requests.try_recv();
+                        continue 'work;
+                    },
+                    request = self.requests.recv() => {
+                        if request.is_some() && failures == 0 {
+                            continue 'work;
                         }
                     },
                 }
@@ -357,6 +366,23 @@ fn retry_delay(failures: u32, random: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_both_npm_codex_layouts_before_later_path_entries() {
+        let npm = tempfile::tempdir().unwrap();
+        let later = tempfile::tempdir().unwrap();
+        let direct = later.path().join("codex.exe");
+        std::fs::write(&direct, []).unwrap();
+        let paths = env::join_paths([npm.path(), later.path()]).unwrap();
+        assert_eq!(find_on_path(&paths), Some(direct));
+
+        for layout in ["codex/codex.exe", "bin/codex.exe"] {
+            let executable = npm.path().join(NPM_CODEX_VENDOR).join(layout);
+            std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            std::fs::write(&executable, []).unwrap();
+            assert_eq!(find_on_path(&paths), Some(executable));
+        }
+    }
 
     #[test]
     fn backoff_doubles_with_jitter_and_caps_at_five_minutes() {
@@ -485,6 +511,65 @@ mod windows_tests {
     }
 
     #[tokio::test]
+    async fn routing_notifications_preserve_the_account_at_startup_and_while_idle() {
+        let trace = Trace::new();
+        let path = trace.0.clone();
+        let mut worker = start(move || fixture("routing", Some(&path)));
+        let online = status(&mut worker, Connection::Online).await;
+        assert_eq!(online.account_epoch, 1);
+        assert_eq!(online.plan, Some("ChatGPT Plus"));
+        let view = online
+            .state
+            .view(Monotonic::now(), TEST_DEADLINE, TEST_DEADLINE * 2);
+        let snapshot = view.snapshot.unwrap();
+        assert_eq!(snapshot.short.unwrap().remaining.to_string(), "73%");
+        assert_eq!(snapshot.long.unwrap().remaining.to_string(), "56%");
+
+        fs::write(trace.release(), []).unwrap();
+        timeout(TEST_DEADLINE, async {
+            while !trace.read().contains("routing") {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.request_refresh();
+        timeout(TEST_DEADLINE, async {
+            while trace.read() != "read\nrouting\nread\n" {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            status(&mut worker, Connection::Online).await.account_epoch,
+            1
+        );
+        worker.shutdown().await.unwrap();
+        assert_eq!(trace.read(), "read\nrouting\nread\neof\n");
+    }
+
+    #[tokio::test]
+    async fn logout_while_idle_clears_the_cached_limits() {
+        let trace = Trace::new();
+        let path = trace.0.clone();
+        let mut worker = start(move || fixture("logout", Some(&path)));
+        let online = status(&mut worker, Connection::Online).await;
+        fs::write(trace.release(), []).unwrap();
+
+        let signed_out = status(&mut worker, Connection::Unauthorized).await;
+        assert_eq!(signed_out.error, Some(ProviderError::Unauthorized));
+        assert_ne!(signed_out.account_epoch, online.account_epoch);
+        assert!(signed_out.plan.is_none());
+        let view = signed_out
+            .state
+            .view(Monotonic::now(), TEST_DEADLINE, TEST_DEADLINE * 2);
+        assert!(view.snapshot.is_none());
+        worker.shutdown().await.unwrap();
+        assert_eq!(trace.read(), "read\neof\n");
+    }
+
+    #[tokio::test]
     async fn coalesces_requests_and_closes_stdin_on_shutdown() {
         let trace = Trace::new();
         let path = trace.0.clone();
@@ -551,16 +636,21 @@ mod windows_tests {
 
     #[tokio::test]
     async fn account_change_discards_previous_data_even_if_the_next_read_fails() {
-        let mut worker = start(|| fixture("switch", None));
-        let online = status(&mut worker, Connection::Online).await;
-        worker.request_refresh();
-        let offline = status(&mut worker, Connection::Offline).await;
-        assert_eq!(offline.error, Some(ProviderError::Server(-32603)));
-        assert_ne!(offline.account_epoch, online.account_epoch);
-        let view = offline
-            .state
-            .view(Monotonic::now(), TEST_DEADLINE, TEST_DEADLINE * 2);
-        assert!(view.snapshot.is_none());
-        worker.shutdown().await.unwrap();
+        for (mode, error) in [
+            ("switch", ProviderError::Server(-32603)),
+            ("notify-switch", ProviderError::AccountChanged),
+        ] {
+            let mut worker = start(move || fixture(mode, None));
+            let online = status(&mut worker, Connection::Online).await;
+            worker.request_refresh();
+            let offline = status(&mut worker, Connection::Offline).await;
+            assert_eq!(offline.error, Some(error));
+            assert_ne!(offline.account_epoch, online.account_epoch);
+            let view = offline
+                .state
+                .view(Monotonic::now(), TEST_DEADLINE, TEST_DEADLINE * 2);
+            assert!(view.snapshot.is_none());
+            worker.shutdown().await.unwrap();
+        }
     }
 }

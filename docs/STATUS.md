@@ -1,5 +1,19 @@
 # Статус разработки
 
+## Совместимость с Codex CLI 0.174.0 — 4 декабря 2026
+
+При проверке сборки на установленном npm CLI обнаружена вторая причина отсутствия лимитов. npm 0.174.0 разместил `codex.exe` в `vendor/x86_64-pc-windows-msvc/bin/`. Предыдущая сборка проверяла только старый подкаталог `codex/` и находила встроенный CLI Codex Desktop, если тот был в PATH. С PATH, ограниченным npm и системными каталогами, предыдущая сборка воспроизвела ошибку поиска EXE. В `src/provider/app_server.rs` добавлены поиск новой раскладки и тест обеих раскладок. [Решение D32](DECISIONS.md#d32--поиск-cli-в-npm-пакете)
+
+После пересборки прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --offline --workspace --all-features` (47 успешных, шесть интерактивных проб пропущены) и `cargo build --locked --offline --release`. `--live` с профилем Windows и PATH, ограниченным npm и системными каталогами, вернул числовые 5H и 7D через npm CLI 0.174.0. Запущенный экземпляр в трее также использует дочерний npm CLI. Отображение значений в панели визуально не подтверждено.
+
+На этапе M0 сверены `codex --version`, `codex app-server --help` и схема `AccountUpdatedNotification`, полученная через `codex app-server generate-json-schema`. Установленная CLI 0.174.0 объявляет необязательный `reason`. Причина регрессии в провайдере M2: `Wire::request` превращал любое `account/updated` в `AccountChanged`, а worker в простое сбрасывал снимок при том же уведомлении. По контракту `workspaceRoutingReady` означает готовность маршрутизации при прежнем владельце. [Решение D31](DECISIONS.md#d31--accountupdated-при-готовности-маршрутизации) · [PR OpenAI #62145](https://github.com/openai/codex/pull/62145)
+
+Изменены `src/provider/protocol.rs`, `src/provider/app_server.rs` и синтетическая фикстура `tests/fixtures/app-server.ps1`. Тесты покрывают исходную последовательность после `initialized`, оба порядка уведомления и ответа, обновление без `reason` из старого протокола, выход, неизвестную причину и сброс кеша при смене аккаунта с тем же тарифом. При проверке ответа учитываются кадры, уже доступные в stdio на момент проверки. Уведомления, пришедшие позже, обрабатываются при получении.
+
+На stable Rust 1.100.1, Windows x64 MSVC для первоначального исправления прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` и `cargo test --locked --offline --workspace --all-features` (46 тестов прошли, шесть интерактивных проб Windows пропущены). Все восемь тестов Windows с дочерним процессом App Server прошли на синтетических данных. Совместимость с CLI 0.125.0 проверена на синтетических кадрах старого формата.
+
+Прошла `cargo build --locked --offline --release` с `CARGO_TARGET_DIR=target/cli-compat`. Собранный EXE с `config.example.toml` вывел демонстрационные лимиты 5H 72% и 7D 38%. Первоначальный запуск проверок встретил отказ sandbox при чтении каталога Cargo. Проверки завершены с локальным инструментарием после разрешения доступа. Удалённые CI и аудит зависимостей для этих изменений не запускались.
+
 ## M6 — Подготовка первого релиза v0.1.0, 4 декабря 2026
 
 Исходный коммит кандидата — `ac538d9` в `main`. [Windows Quality Gate](https://github.com/denwir/CodexUsageMonitor/actions/runs/47387351131) и [Rust Security Audit](https://github.com/denwir/CodexUsageMonitor/actions/runs/47387350572) прошли на этом коммите. Обновление окна «О программе» из PR #11 было слито в ветку настроек, но в этот коммит `main` не вошло.
