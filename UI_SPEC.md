@@ -15,6 +15,8 @@ Dual Bar and tray share a native Windows shortcut menu with individually drawn r
 
 The root includes Open dashboard, Refresh limits, Widget, Settings, Help and Exit. Widget toggles Dual Bar and marks its current position. Help opens About or the GitHub repository. Select menu items with the left button or the normal Windows menu keyboard navigation. The menu closes on outside mouse press, Escape, loss of activation or selection. A second right click on Dual Bar dismisses it. About shows the product name, build version, description, GitHub repository button and Close.
 ## Settings
-Proposed 620×420 DIP minimum, native controls preferred. Sections General, Appearance, Limits, Notifications, Connection, About. Theme system/dark/light, auto/tray mode, refresh interval, warning/critical thresholds, autostart opt-in, notifications opt-in, portable path, CLI path, diagnostics. Validate critical < warning; no credential fields. Apply changes without restart when safe. Tab navigation and accessible labels.
+The client area is 620×466 DIP. The three sections are Appearance, Limits and notifications, and Connection and startup. Use two columns for short fields and a full-width CLI path field. The footer shows the configuration path and places Cancel to the left of the accent Save button.
+
+Use the light, dark, or system high-contrast palette. Use Segoe UI Variable Text with ClearType and a Segoe UI fallback. The content title is 16 DIP semibold, section titles 13 DIP semibold, controls and labels 13 DIP regular, and hints and the configuration path 11 DIP regular. Keep native Win32 controls, tab order, and input validation. Recalculate fonts and control bounds when the window changes DPI. Apply saved settings in the current session.
 ## DPI examples
 100% widget 124×40 popup 340×332; 125% 155×50 / 425×415; 150% 186×60 / 510×498; 200% 248×80 / 680×664. Test mixed monitors and clipping. Pixel-perfect target is the coordinate table, not conceptual mockups.

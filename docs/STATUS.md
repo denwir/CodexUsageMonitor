@@ -1,5 +1,13 @@
 # Статус разработки
 
+## M6 — Дизайн окна настроек, 4 декабря 2026
+
+Согласованный макет перенесён в окно Win32. Три секции используют общие светлую и тёмную палитры, системные цвета высокой контрастности и типографику Segoe UI Variable Text. Нативные поля, списки и кнопки получают шрифты по DPI. Изменены `src/platform/settings.rs`, `src/platform/settings/appearance.rs`, `src/platform/mod.rs`, `src/platform/menu/native.rs`, `src/ui/mod.rs`, `Cargo.toml` и `UI_SPEC.md`. В существующем пакете `windows` подключены константы стилей нативных подписей. [Решение D28](DECISIONS.md#d28--оформление-окна-настроек)
+
+Прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` и `cargo test --locked --offline --workspace --all-features` (44 теста). На Windows 11 build 26300 отдельно прошли шесть интерактивных проб через `cargo test --locked --offline installed_ -- --ignored --test-threads=1 --nocapture`. Проба настроек проверила цвета кнопки и списка в обеих палитрах, чтение изменённых полей и пересчёт размеров и параметров GDI-шрифтов при тестовых сообщениях DPI 96/120/144/192. Ручное перемещение между мониторами и визуальная проверка системной высокой контрастности остаются в матрице приёмки.
+
+Прошла `cargo build --locked --offline --release --target-dir target/settings-design` для MSVC x64. Новый EXE с `config.example.toml` вывел демонстрационные лимиты 5H 72% и 7D 38%.
+
 ## M6 — Видимость Dual Bar в светлой теме, 4 декабря 2026
 
 Светлая палитра приложения на тёмной панели задач не проходила проверку контраста, и Dual Bar скрывался. Серый цвет неизвестных значений в светлой палитре также не достигал 4,5:1 даже на белом фоне. Dual Bar теперь пробует вторую палитру дизайн-токенов при недостаточном контрасте. Изменены `src/platform/{mod,widget}.rs`, `design/tokens.json` и `UI_SPEC.md`. [Решение D27](DECISIONS.md#d27--контраст-dual-bar-на-панели-задач)

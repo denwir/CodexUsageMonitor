@@ -1,4 +1,7 @@
+mod appearance;
+
 use std::{
+    cell::RefCell,
     ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -10,10 +13,13 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::{
-            COLOR_WINDOW, DEFAULT_GUI_FONT, GetMonitorInfoW, GetStockObject, GetSysColorBrush,
-            MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+            COLOR_WINDOW, GetMonitorInfoW, GetSysColorBrush, MONITOR_DEFAULTTONULL,
+            MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            SystemServices::{SS_NOPREFIX, SS_PATHELLIPSIS},
+        },
         UI::{
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
             Input::KeyboardAndMouse::SetFocus,
@@ -26,8 +32,9 @@ use windows::{
 use super::{CLOSE_SETTINGS, SAVE_SETTINGS, Window, popup::local, wide};
 use crate::{
     config::{Config, Locale, Mode, Theme, WidgetPosition},
-    ui::px,
+    ui::{Palette, Tokens, px},
 };
+use appearance::{Appearance, Control, Kind};
 
 const CLASS: PCWSTR = w!("CodexUsageMonitor.Settings");
 const THEME: usize = 2101;
@@ -50,7 +57,14 @@ const POSITIONS: [Option<WidgetPosition>; 5] = [
     Some(WidgetPosition::Beside),
 ];
 
-pub(super) struct Dialog(Window);
+const WIDTH: i32 = 620;
+const HEIGHT: i32 = 466;
+const PANELS: [[i32; 4]; 3] = [[16, 42, 588, 122], [16, 169, 588, 99], [16, 273, 588, 136]];
+
+pub(super) struct Dialog {
+    window: Window,
+    appearance: Box<Appearance>,
+}
 
 pub(super) struct Placement {
     pub point: Option<POINT>,
@@ -147,7 +161,11 @@ fn window_origin(work: RECT, width: i32, height: i32, saved: Option<POINT>) -> P
 
 impl Dialog {
     pub fn hwnd(&self) -> HWND {
-        self.0.0
+        self.window.0
+    }
+
+    pub fn set_palette(&self, palette: Palette) {
+        self.appearance.set_palette(self.hwnd(), palette);
     }
 
     pub fn show(&self) {
@@ -175,6 +193,8 @@ impl Dialog {
         config: &Config,
         path: Option<&Path>,
         saved: Option<POINT>,
+        tokens: &Tokens,
+        palette: Palette,
     ) -> Result<Self> {
         let t = |ru, en| local(&config.ui.locale, ru, en);
         // SAFETY: HWND creation, class registration and synchronous control messages
@@ -202,7 +222,7 @@ impl Dialog {
                 ..Default::default()
             };
             GetMonitorInfoW(monitor, &mut info).ok()?;
-            let style = WS_CAPTION | WS_SYSMENU;
+            let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
             let title = wide(t("Настройки Codex Usage", "Codex Usage settings"));
             let hwnd = CreateWindowExW(
                 WS_EX_DLGMODALFRAME,
@@ -221,8 +241,8 @@ impl Dialog {
             let window = Window(hwnd);
             let dpi = GetDpiForWindow(hwnd).max(96);
             let mut bounds = RECT {
-                right: px(620, dpi),
-                bottom: px(420, dpi),
+                right: px(WIDTH, dpi),
+                bottom: px(HEIGHT, dpi),
                 ..Default::default()
             };
             AdjustWindowRectExForDpi(&mut bounds, style, false, WS_EX_DLGMODALFRAME, dpi)?;
@@ -242,41 +262,53 @@ impl Dialog {
                 height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            let control = |class, text: &[u16], id, style: WINDOW_STYLE, pos: [i32; 4]| {
-                let [x, y, width, height] = pos.map(|dip| px(dip, dpi));
+            let controls = RefCell::new(Vec::new());
+            let control = |class, text: &[u16], id, style: WINDOW_STYLE, bounds, kind| {
                 let handle = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     class,
                     PCWSTR(text.as_ptr()),
                     WS_CHILD | WS_VISIBLE | style,
-                    x,
-                    y,
-                    width,
-                    height,
+                    0,
+                    0,
+                    0,
+                    0,
                     Some(hwnd),
                     (id != 0).then_some(HMENU(id as *mut _)),
                     Some(module),
                     None,
                 )?;
-                SendMessageW(
+                controls.borrow_mut().push(Control {
                     handle,
-                    WM_SETFONT,
-                    Some(WPARAM(font.0 as usize)),
-                    Some(LPARAM(0)),
-                );
+                    bounds,
+                    kind,
+                });
                 Ok::<_, Error>(handle)
             };
-            let label =
-                |text: &str, pos| control(w!("STATIC"), &wide(text), 0, WINDOW_STYLE(0), pos);
+            let label = |text: &str, bounds, kind, flags| {
+                control(
+                    w!("STATIC"),
+                    &wide(text),
+                    0,
+                    WINDOW_STYLE(SS_NOPREFIX.0 | flags),
+                    bounds,
+                    kind,
+                )
+            };
+            let field_label = |text, x, y, width| label(text, [x, y, width, 17], Kind::Body, 0);
             let combo = |id, caption, x, y, options: &[&str], selected| -> Result<HWND> {
-                label(caption, [x, y, 270, 18])?;
+                field_label(caption, x, y, 276)?;
                 let ctrl = control(
                     w!("COMBOBOX"),
                     &[0],
                     id,
-                    WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                    [x, y + 19, 270, 130],
+                    WS_TABSTOP
+                        | WS_VSCROLL
+                        | WINDOW_STYLE(
+                            (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+                        ),
+                    [x, y + 17, 276, 28],
+                    Kind::Combo,
                 )?;
                 for option in options {
                     let text = wide(option);
@@ -291,37 +323,68 @@ impl Dialog {
                 Ok(ctrl)
             };
             let edit = |id, caption, text: &[u16], x, y, width, numeric| -> Result<()> {
-                label(caption, [x, y, width, 18])?;
+                field_label(caption, x, y, width)?;
                 let style = WS_TABSTOP
-                    | WS_BORDER
                     | WINDOW_STYLE((ES_AUTOHSCROLL | if numeric { ES_NUMBER } else { 0 }) as u32);
-                control(w!("EDIT"), text, id, style, [x, y + 20, width, 23])?;
+                control(
+                    w!("EDIT"),
+                    text,
+                    id,
+                    style,
+                    [x, y + 17, width, 28],
+                    Kind::Edit,
+                )?;
                 Ok(())
             };
-            let checkbox = |id, caption, checked, x, y| -> Result<()> {
+            let checkbox = |id, caption, checked, bounds| -> Result<()> {
                 let ctrl = control(
                     w!("BUTTON"),
                     &wide(caption),
                     id,
                     WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                    [x, y, 280, 24],
+                    bounds,
+                    Kind::Check,
                 )?;
                 SendMessageW(ctrl, BM_SETCHECK, Some(WPARAM(usize::from(checked))), None);
                 Ok(())
             };
+            label(
+                t("Настройки", "Settings"),
+                [16, 12, 588, 24],
+                Kind::Title,
+                0,
+            )?;
+            label(
+                t("Внешний вид", "Appearance"),
+                [28, 47, 390, 17],
+                Kind::Section,
+                0,
+            )?;
+            label(
+                t("Лимиты и уведомления", "Limits and notifications"),
+                [28, 174, 390, 17],
+                Kind::Section,
+                0,
+            )?;
+            label(
+                t("Подключение и запуск", "Connection and startup"),
+                [28, 278, 390, 17],
+                Kind::Section,
+                0,
+            )?;
             let first = combo(
                 MODE,
                 t("Режим показа", "Display mode"),
-                22,
-                17,
+                28,
+                64,
                 &["Dual Bar", t("Только трей", "Tray only")],
                 usize::from(config.ui.mode == Mode::Tray),
             )?;
             combo(
                 POSITION,
                 t("Положение Dual Bar", "Dual Bar position"),
-                324,
-                17,
+                316,
+                64,
                 &[
                     t("Автоматически", "Automatic"),
                     t("Слева", "Left"),
@@ -336,9 +399,9 @@ impl Dialog {
             )?;
             combo(
                 THEME,
-                t("Тема", "Theme"),
-                22,
-                72,
+                t("Тема приложения", "App theme"),
+                28,
+                109,
                 &[
                     t("Системная", "System"),
                     t("Светлая", "Light"),
@@ -353,8 +416,8 @@ impl Dialog {
             combo(
                 LANGUAGE,
                 t("Язык", "Language"),
-                324,
-                72,
+                316,
+                109,
                 &["Русский", "English"],
                 usize::from(config.ui.locale == Locale::English),
             )?;
@@ -362,27 +425,18 @@ impl Dialog {
                 WARNING,
                 t("Порог предупреждения, %", "Warning threshold, %"),
                 &wide(&config.limits.warning_percent.to_string()),
-                22,
-                125,
-                270,
+                28,
+                192,
+                276,
                 true,
             )?;
             edit(
                 CRITICAL,
                 t("Критический порог, %", "Critical threshold, %"),
                 &wide(&config.limits.critical_percent.to_string()),
-                324,
-                125,
-                270,
-                true,
-            )?;
-            edit(
-                INTERVAL,
-                t("Обновление, секунд", "Refresh interval in seconds"),
-                &wide(&config.provider.refresh_seconds.to_string()),
-                22,
-                179,
-                270,
+                316,
+                192,
+                276,
                 true,
             )?;
             checkbox(
@@ -392,8 +446,16 @@ impl Dialog {
                     "Notify when remaining quota crosses a threshold",
                 ),
                 config.general.notifications,
-                22,
-                234,
+                [28, 239, 564, 24],
+            )?;
+            edit(
+                INTERVAL,
+                t("Обновление, секунд", "Refresh interval in seconds"),
+                &wide(&config.provider.refresh_seconds.to_string()),
+                28,
+                296,
+                276,
+                true,
             )?;
             checkbox(
                 AUTOSTART,
@@ -402,8 +464,7 @@ impl Dialog {
                     "Start when I sign in to Windows",
                 ),
                 config.general.autostart,
-                324,
-                234,
+                [316, 313, 276, 28],
             )?;
             let cli: Vec<_> = config
                 .provider
@@ -415,39 +476,56 @@ impl Dialog {
                 .collect();
             edit(
                 EXECUTABLE,
-                t(
-                    "Путь к codex.exe (пусто — поиск в PATH)",
-                    "Path to codex.exe (blank searches PATH)",
-                ),
+                t("Путь к codex.exe", "Path to codex.exe"),
                 &cli,
-                22,
-                272,
-                572,
+                28,
+                341,
+                564,
                 false,
             )?;
             label(
-                &format!(
-                    "{}  {}",
-                    t("Конфигурация", "Configuration"),
-                    path.map_or_else(|| "—".into(), |p| p.display().to_string())
-                ),
-                [22, 326, 572, 33],
+                t("Пустое поле — поиск в PATH", "Blank searches PATH"),
+                [28, 388, 564, 16],
+                Kind::Hint,
+                0,
             )?;
-            control(
-                w!("BUTTON"),
-                &wide(t("Сохранить", "Save")),
-                APPLY,
-                WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                [383, 369, 101, 30],
+            label(
+                t("Конфигурация", "Configuration"),
+                [16, 426, 380, 15],
+                Kind::Caption,
+                0,
+            )?;
+            let config_path = path.map_or_else(|| "—".into(), |p| p.display().to_string());
+            label(
+                &config_path,
+                [16, 442, 380, 15],
+                Kind::Caption,
+                SS_PATHELLIPSIS.0,
             )?;
             control(
                 w!("BUTTON"),
                 &wide(t("Отмена", "Cancel")),
                 CANCEL,
                 WS_TABSTOP,
-                [493, 369, 101, 30],
+                [412, 428, 92, 30],
+                Kind::Button,
             )?;
-            let dialog = Self(window);
+            control(
+                w!("BUTTON"),
+                &wide(t("Сохранить", "Save")),
+                APPLY,
+                WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                [512, 428, 92, 30],
+                Kind::Button,
+            )?;
+            let appearance = Box::new(Appearance::new(
+                tokens,
+                palette,
+                dpi,
+                controls.into_inner(),
+            )?);
+            let dialog = Self { window, appearance };
+            dialog.appearance.attach(hwnd)?;
             dialog.show();
             let _ = SetFocus(Some(first));
             Ok(dialog)
@@ -520,8 +598,8 @@ unsafe extern "system" fn dialog_proc(
         WM_CLOSE => CLOSE_SETTINGS,
         WM_COMMAND if key.0 & 0xFFFF == APPLY => SAVE_SETTINGS,
         WM_COMMAND if key.0 & 0xFFFF == CANCEL => CLOSE_SETTINGS,
-        // SAFETY: Unhandled messages are passed through with the unchanged parameters.
-        _ => return unsafe { DefWindowProcW(hwnd, message, key, param) },
+        // SAFETY: The callback is on the UI thread and the dialog owns the attached appearance.
+        _ => return unsafe { appearance::dispatch(hwnd, message, key, param) },
     };
     // SAFETY: The owner is obtained from USER32 and no pointers are sent in messages.
     unsafe {
