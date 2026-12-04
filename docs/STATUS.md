@@ -1,5 +1,11 @@
 # Статус разработки
 
+## M6 — Оформление окна «О программе», 4 декабря 2026
+
+Согласованный макет перенесён в окно Win32 размером 360×216 DIP. Добавлены иконка из EXE, отдельная типографика версии и названия, акцентная кнопка «Закрыть» и обновление палитры открытого окна. Изменены `src/platform/{menu,mod,settings,tray}.rs`, `src/platform/settings/appearance.rs` и `UI_SPEC.md`. [Решение D29](DECISIONS.md#d29--оформление-окна-о-программе)
+
+Прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --offline --workspace --all-features` (44 теста) и `cargo build --locked --offline --release --target-dir target/about-design` под MSVC x64. На Windows отдельно прошли шесть проб через `cargo test --locked --offline installed_ -- --ignored --test-threads=1 --nocapture`. Проба «О программе» подтвердила параметры GDI-шрифтов, цвет версии и фон в обеих палитрах, а также обе команды. Иконка размером 40 px загрузилась из ресурса готового EXE. Запуск с `config.example.toml` вывел демонстрационные 5H 72% и 7D 38%. Визуальная проверка на мониторах с разным DPI и в системном режиме высокой контрастности остаётся открытой.
+
 ## M6 — Дизайн окна настроек, 4 декабря 2026
 
 Согласованный макет перенесён в окно Win32. Три секции используют общие светлую и тёмную палитры, системные цвета высокой контрастности и типографику Segoe UI Variable Text. Нативные поля, списки и кнопки получают шрифты по DPI. Изменены `src/platform/settings.rs`, `src/platform/settings/appearance.rs`, `src/platform/mod.rs`, `src/platform/menu/native.rs`, `src/ui/mod.rs`, `Cargo.toml` и `UI_SPEC.md`. В существующем пакете `windows` подключены константы стилей нативных подписей. [Решение D28](DECISIONS.md#d28--оформление-окна-настроек)

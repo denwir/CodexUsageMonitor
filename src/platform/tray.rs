@@ -26,7 +26,7 @@ impl Drop for Bitmap {
     }
 }
 
-struct Icon(HICON);
+pub(super) struct Icon(pub HICON);
 
 impl Icon {
     fn from_bgra(size: usize, bytes: &[u8]) -> Result<Self> {

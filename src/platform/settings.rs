@@ -1,4 +1,5 @@
 mod appearance;
+pub(super) use appearance::Painter;
 
 use std::{
     cell::RefCell,

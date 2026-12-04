@@ -199,16 +199,7 @@ impl Appearance {
     }
 
     fn action_text(&self) -> Rgb {
-        let palette = self.palette.get();
-        if palette == self.light {
-            palette.card
-        } else if palette == self.dark {
-            palette.window
-        } else {
-            // SAFETY: GetSysColor reads the live system high-contrast foreground.
-            let raw = unsafe { GetSysColor(COLOR_HIGHLIGHTTEXT) };
-            Rgb(raw as u8, (raw >> 8) as u8, (raw >> 16) as u8)
-        }
+        super::super::accent_text(self.palette.get(), self.light, self.dark)
     }
 
     fn paint(&self, hwnd: HWND, dc: HDC) {
@@ -469,23 +460,23 @@ unsafe fn combo_text(hwnd: HWND, index: usize) -> Vec<u16> {
     }
 }
 
-struct Painter(HDC, i32);
+pub(in crate::platform) struct Painter(HDC, i32);
 
 impl Painter {
     // SAFETY for all drawing methods: The caller keeps the DC alive. Drop restores its state.
-    unsafe fn new(dc: HDC) -> Option<Self> {
+    pub(in crate::platform) unsafe fn new(dc: HDC) -> Option<Self> {
         let saved = unsafe { SaveDC(dc) };
         (saved != 0).then_some(Self(dc, saved))
     }
 
-    fn fill(&self, rect: RECT, rgb: Rgb) {
+    pub(in crate::platform) fn fill(&self, rect: RECT, rgb: Rgb) {
         unsafe {
             SetDCBrushColor(self.0, colorref(rgb));
             FillRect(self.0, &rect, HBRUSH(GetStockObject(DC_BRUSH).0));
         }
     }
 
-    fn frame(&self, rect: RECT, fill: Rgb, border: Rgb, radius: i32) {
+    pub(in crate::platform) fn frame(&self, rect: RECT, fill: Rgb, border: Rgb, radius: i32) {
         unsafe {
             SelectObject(self.0, GetStockObject(DC_BRUSH));
             SelectObject(self.0, GetStockObject(DC_PEN));
@@ -511,7 +502,7 @@ impl Painter {
         }
     }
 
-    fn text(
+    pub(in crate::platform) fn text(
         &self,
         font: HGDIOBJ,
         ink: Rgb,

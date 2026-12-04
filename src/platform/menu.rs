@@ -30,11 +30,13 @@ use crate::{
 };
 
 use super::{
-    ABOUT, EXIT, OPEN, REFRESH, SETTINGS, SURFACE_ACTION, Window, colorref, popup::local, wide,
-    widget::Object,
+    ABOUT, EXIT, OPEN, REFRESH, SETTINGS, SURFACE_ACTION, Window, accent_text, colorref,
+    popup::local, settings::Painter, tray::Icon, wide, widget::Object,
 };
 
 const CLASS: PCWSTR = w!("CodexUsageMonitor.Menu");
+const ABOUT_WIDTH: i32 = 360;
+const ABOUT_HEIGHT: i32 = 216;
 pub(super) const REPOSITORY: usize = 1006;
 pub(super) type Entry = (usize, &'static str, &'static str, u16);
 pub(super) const ENTRIES: [Entry; 5] = [
@@ -79,10 +81,9 @@ pub(super) struct Surface {
 
 struct Content {
     owner: HWND,
-    about: bool,
     palette: Palette,
     body: Object,
-    title: Object,
+    about_details: Option<About>,
     icons: Object,
     background: Object,
     border: Object,
@@ -100,6 +101,20 @@ struct Content {
     icon_radius: i32,
     icon_gap: i32,
     row_inset: i32,
+}
+
+struct About {
+    labels: [HWND; 4],
+    title_font: Object,
+    caption_font: Object,
+    icon: Option<Icon>,
+    icon_origin: i32,
+    icon_top: i32,
+    icon_size: i32,
+    action_text: Rgb,
+    button_radius: i32,
+    hover_opacity: f64,
+    pressed_opacity: f64,
 }
 
 struct Row {
@@ -151,7 +166,7 @@ impl Surface {
                 "Codex Usage Monitor menu",
             )
         };
-        let caption = wide(caption);
+        let window_caption = wide(caption);
         // SAFETY: Windows and GDI objects are created on the UI thread. The popup is initially
         // hidden. Its boxed content is attached after all controls have been created.
         unsafe {
@@ -167,7 +182,7 @@ impl Surface {
             let window = Window(CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 CLASS,
-                PCWSTR(caption.as_ptr()),
+                PCWSTR(window_caption.as_ptr()),
                 WS_POPUP | WS_CLIPCHILDREN,
                 point.x,
                 point.y,
@@ -186,9 +201,9 @@ impl Surface {
             } else {
                 menu.padding
             };
-            let width = p(if about { 360 } else { menu.width });
+            let width = p(if about { ABOUT_WIDTH } else { menu.width });
             let height = p(if about {
-                140 + menu.row_height
+                ABOUT_HEIGHT
             } else {
                 row_top(menu, ENTRIES.len() as i32) + padding
             });
@@ -216,8 +231,21 @@ impl Surface {
                 return Err(Error::from_thread());
             }
 
-            let body = font(&tokens.font, tokens.font.body, dpi)?;
-            let title = font(&tokens.font, tokens.font.title, dpi)?;
+            let about_font = |(size, weight): (f32, u16)| {
+                native::resolve_font(
+                    [&tokens.font.widget_family, &tokens.font.fallback],
+                    size.round() as i32,
+                    weight,
+                    dpi,
+                    CLEARTYPE_QUALITY,
+                )
+                .map(|(font, _)| font)
+            };
+            let body = if about {
+                about_font(tokens.font.body)?
+            } else {
+                font(&tokens.font, tokens.font.body, dpi)?
+            };
             let icons = make_font(w!("Segoe Fluent Icons"), menu.icon_size, 400, dpi)?;
             let mut rows = Vec::new();
             let entries = if about {
@@ -228,20 +256,25 @@ impl Surface {
             for (index, &(id, ru, en, icon)) in entries.iter().enumerate() {
                 let mut label = wide(local(locale, ru, en));
                 let top = if about {
-                    124
+                    173
                 } else {
                     row_top(menu, index as i32)
                 };
                 let left = if about {
-                    padding + index as i32 * 206
+                    if index == 0 {
+                        padding
+                    } else {
+                        ABOUT_WIDTH - padding - 88
+                    }
                 } else {
                     padding
                 };
                 let right = if about && index == 0 {
-                    216
+                    padding + 150
                 } else {
-                    (if about { 360 } else { menu.width }) - padding
+                    (if about { ABOUT_WIDTH } else { menu.width }) - padding
                 };
+                let row_height = if about { 30 } else { menu.row_height };
                 let button = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
@@ -250,7 +283,7 @@ impl Surface {
                     p(left),
                     p(top),
                     p(right) - p(left),
-                    p(top + menu.row_height) - p(top),
+                    p(top + row_height) - p(top),
                     Some(hwnd),
                     Some(HMENU(id as *mut _)),
                     Some(module),
@@ -264,51 +297,83 @@ impl Surface {
                     icon,
                 });
             }
-            let mut labels = Vec::new();
-            if about {
+            let about_details = if about {
+                let title_font = about_font(tokens.font.title)?;
+                let caption_font = about_font(tokens.font.caption)?;
                 let version = format!(
                     "{} {}",
                     local(locale, "Версия", "Version"),
                     env!("CARGO_PKG_VERSION")
                 );
-                for (text, y, height) in [
-                    ("Codex Usage Monitor", 16, 24),
-                    (version.as_str(), 44, 20),
-                    (
-                        local(
-                            locale,
-                            "Мониторинг использования Codex и остатков лимитов в Windows.",
-                            "Real-time Codex usage and rate limit monitoring for Windows.",
-                        ),
-                        74,
-                        42,
-                    ),
-                ] {
+                let label = |text: &str, x, y, height| {
                     let text = wide(text);
                     let label = CreateWindowExW(
                         WINDOW_EX_STYLE::default(),
                         w!("STATIC"),
                         PCWSTR(text.as_ptr()),
                         WS_CHILD | WS_VISIBLE,
-                        p(padding),
+                        p(x),
                         p(y),
-                        width - p(padding * 2),
+                        width - p(x) - p(padding),
                         p(y + height) - p(y),
                         Some(hwnd),
                         None,
                         Some(module),
                         None,
                     )?;
-                    labels.push(label);
-                }
-            }
+                    Ok::<_, Error>(label)
+                };
+                let labels = [
+                    label(caption, padding, 8, 20)?,
+                    label("Codex Usage Monitor", padding + 52, 53, 22)?,
+                    label(&version, padding + 52, 77, 16)?,
+                    label(
+                        local(
+                            locale,
+                            "Мониторинг использования Codex и остатков лимитов в Windows.",
+                            "Real-time Codex usage and rate limit monitoring for Windows.",
+                        ),
+                        padding,
+                        108,
+                        42,
+                    )?,
+                ];
+                let icon_size = p(40);
+                let icon = LoadImageW(
+                    Some(module),
+                    PCWSTR(std::ptr::without_provenance(1)),
+                    IMAGE_ICON,
+                    icon_size,
+                    icon_size,
+                    LR_DEFAULTCOLOR,
+                )
+                .map(|handle| Icon(HICON(handle.0)))
+                .ok();
+                Some(About {
+                    labels,
+                    title_font,
+                    caption_font,
+                    icon,
+                    icon_origin: p(padding),
+                    icon_top: p(52),
+                    icon_size,
+                    action_text: accent_text(palette, tokens.themes.light, tokens.themes.dark),
+                    button_radius: p(tokens.widget.radius),
+                    hover_opacity: tokens.widget.hover_opacity,
+                    pressed_opacity: tokens.widget.pressed_opacity,
+                })
+            } else {
+                None
+            };
             let gutters = if about {
-                vec![RECT {
-                    left: p(padding),
-                    top: p(116),
-                    right: width - p(padding),
-                    bottom: p(117),
-                }]
+                [35, 161]
+                    .map(|y| RECT {
+                        left: 1,
+                        top: p(y),
+                        right: width - 1,
+                        bottom: p(y + 1),
+                    })
+                    .to_vec()
             } else {
                 let top = row_top(menu, 3) - menu.separator - menu.padding / 2;
                 vec![RECT {
@@ -321,10 +386,9 @@ impl Surface {
             let base = if about { palette.window } else { palette.card };
             let content = Box::new(Content {
                 owner,
-                about,
                 palette,
                 body,
-                title,
+                about_details,
                 icons,
                 rows,
                 radius,
@@ -343,19 +407,29 @@ impl Surface {
                 icon_gap: p(menu.icon_gap),
                 row_inset: p(menu.row_inset),
             });
-            for (index, label) in labels.into_iter().enumerate() {
-                let font = if index == 0 {
-                    &content.title
-                } else {
-                    &content.body
-                };
-                SendMessageW(label, WM_SETFONT, Some(WPARAM(font.0.0 as usize)), None);
+            if let Some(about) = &content.about_details {
+                for (label, font) in about.labels.into_iter().zip([
+                    &content.body,
+                    &about.title_font,
+                    &about.caption_font,
+                    &content.body,
+                ]) {
+                    SendMessageW(label, WM_SETFONT, Some(WPARAM(font.0.0 as usize)), None);
+                }
+                for row in &content.rows {
+                    SendMessageW(
+                        row.hwnd,
+                        WM_SETFONT,
+                        Some(WPARAM(content.body.0.0 as usize)),
+                        None,
+                    );
+                }
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *content) as isize);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetForegroundWindow(hwnd);
             if GetForegroundWindow() == hwnd {
-                let _ = SetFocus(Some(content.rows[0].hwnd));
+                let _ = SetFocus(Some(content.rows[usize::from(about)].hwnd));
             }
             Ok(Self { window, content })
         }
@@ -366,7 +440,29 @@ impl Surface {
     }
 
     pub fn is_about(&self) -> bool {
-        self.content.about
+        self.content.about_details.is_some()
+    }
+
+    pub fn set_about_palette(&mut self, tokens: &Tokens, palette: Palette) {
+        let content = &mut *self.content;
+        if let Some(about) = &mut content.about_details
+            && content.palette != palette
+            && let (Ok(background), Ok(border)) = (brush(palette.window), brush(palette.border))
+        {
+            about.action_text = accent_text(palette, tokens.themes.light, tokens.themes.dark);
+            content.palette = palette;
+            content.background = background;
+            content.border = border;
+            // SAFETY: The palette is fully updated before invalidating the live window.
+            unsafe {
+                let _ = RedrawWindow(
+                    Some(self.window.0),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
+            }
+        }
     }
 
     pub fn filter_message(&self, message: &MSG) -> bool {
@@ -387,7 +483,7 @@ impl Surface {
                         return true;
                     }
                     key if key == VK_RETURN.0 => {
-                        let row = &rows[current.unwrap_or(0)];
+                        let row = &rows[current.unwrap_or(usize::from(self.is_about()))];
                         SendMessageW(row.hwnd, BM_CLICK, None, None);
                         return true;
                     }
@@ -490,12 +586,31 @@ impl Content {
                 for gutter in &self.gutters {
                     FillRect(dc, gutter, HBRUSH(self.border.0.0));
                 }
+                if let Some(about) = &self.about_details
+                    && let Some(icon) = &about.icon
+                {
+                    let _ = DrawIconEx(
+                        dc,
+                        about.icon_origin,
+                        about.icon_top,
+                        icon.0,
+                        about.icon_size,
+                        about.icon_size,
+                        0,
+                        None,
+                        DI_NORMAL,
+                    );
+                }
             }
             let _ = EndPaint(hwnd, &paint);
         }
     }
 
     fn draw_row(&self, item: &DRAWITEMSTRUCT, row: &Row) {
+        if let Some(about) = &self.about_details {
+            self.draw_about_button(item, row, about);
+            return;
+        }
         // SAFETY: The DRAWITEM payload and HDC are valid for this message. Changes to the
         // borrowed HDC are saved and restored before returning.
         unsafe {
@@ -512,8 +627,6 @@ impl Content {
                 Some(&self.pressed_brush)
             } else if hovered {
                 Some(&self.hover_brush)
-            } else if self.about {
-                Some(&self.icon_brush)
             } else {
                 None
             };
@@ -540,16 +653,14 @@ impl Content {
                 ..label
             };
             let primary = row.id == OPEN;
-            if !self.about {
-                let tile = rounded_region(icon, self.icon_radius);
-                let tile_brush = if primary {
-                    &self.accent_brush
-                } else {
-                    &self.icon_brush
-                };
-                if !tile.0.is_invalid() {
-                    let _ = FillRgn(dc, HRGN(tile.0.0), HBRUSH(tile_brush.0.0));
-                }
+            let tile = rounded_region(icon, self.icon_radius);
+            let tile_brush = if primary {
+                &self.accent_brush
+            } else {
+                &self.icon_brush
+            };
+            if !tile.0.is_invalid() {
+                let _ = FillRgn(dc, HRGN(tile.0.0), HBRUSH(tile_brush.0.0));
             }
             let icon_color = if primary || hovered {
                 self.palette.accent
@@ -573,6 +684,47 @@ impl Content {
             let _ = RestoreDC(dc, saved);
         }
     }
+
+    fn draw_about_button(&self, item: &DRAWITEMSTRUCT, row: &Row, about: &About) {
+        let palette = self.palette;
+        let primary = row.id == 0;
+        let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+        let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
+        let (base, ink) = if primary {
+            (palette.accent, about.action_text)
+        } else {
+            (palette.control, palette.text)
+        };
+        let fill = if pressed {
+            tint(base, ink, about.pressed_opacity)
+        } else if self.hover.get() == row.hwnd {
+            tint(base, ink, about.hover_opacity)
+        } else {
+            base
+        };
+        let border = if primary { fill } else { palette.secondary };
+        // SAFETY: WM_DRAWITEM supplies this DC and bounds. Painter restores the DC state.
+        unsafe {
+            let Some(painter) = Painter::new(item.hDC) else {
+                return;
+            };
+            painter.fill(item.rcItem, palette.window);
+            painter.frame(item.rcItem, fill, border, about.button_radius);
+            let mut label = item.rcItem;
+            let inset = (about.button_radius * 2).max(1);
+            let _ = InflateRect(&mut label, -inset, -2);
+            painter.text(
+                self.body.0,
+                ink,
+                label,
+                row.label.clone(),
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            if focused {
+                let _ = DrawFocusRect(item.hDC, &label);
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -583,8 +735,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let content = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Content).as_ref()?;
             match msg {
                 WM_CLOSE => content.post(hwnd, 0),
-                WM_CANCELMODE | WM_DPICHANGED if !content.about => content.post(hwnd, 0),
-                WM_ACTIVATE if !content.about && wp.0 & 0xffff == WA_INACTIVE as usize => {
+                WM_CANCELMODE | WM_DPICHANGED if content.about_details.is_none() => {
+                    content.post(hwnd, 0)
+                }
+                WM_ACTIVATE
+                    if content.about_details.is_none() && wp.0 & 0xffff == WA_INACTIVE as usize =>
+                {
                     content.post(hwnd, 0);
                 }
                 WM_COMMAND
@@ -605,7 +761,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 WM_CTLCOLORSTATIC => {
                     let dc = HDC(wp.0 as *mut _);
-                    SetTextColor(dc, colorref(content.palette.text));
+                    let version = content
+                        .about_details
+                        .as_ref()
+                        .is_some_and(|about| about.labels[2].0 as isize == lp.0);
+                    let ink = if version {
+                        content.palette.secondary
+                    } else {
+                        content.palette.text
+                    };
+                    SetTextColor(dc, colorref(ink));
                     SetBkColor(dc, colorref(content.palette.window));
                     return Some(LRESULT(content.background.0.0 as isize));
                 }
@@ -837,7 +1002,44 @@ mod tests {
             }));
             action(&menu, 0);
             drop(menu);
-            let about = open(true);
+            let mut about = open(true);
+            let details = about.content.about_details.as_ref().unwrap();
+            let dpi = GetDpiForWindow(about.hwnd()).max(96);
+            for (label, (size, weight)) in
+                details
+                    .labels
+                    .into_iter()
+                    .zip([(13, 400), (16, 600), (11, 400), (13, 400)])
+            {
+                let font = SendMessageW(label, WM_GETFONT, None, None);
+                let mut log = LOGFONTW::default();
+                assert_eq!(
+                    GetObjectW(
+                        HGDIOBJ(font.0 as *mut _),
+                        size_of::<LOGFONTW>() as i32,
+                        Some((&mut log as *mut LOGFONTW).cast())
+                    ),
+                    size_of::<LOGFONTW>() as i32,
+                );
+                assert_eq!(
+                    (log.lfHeight, log.lfWeight, log.lfQuality),
+                    (-px(size, dpi), weight, CLEARTYPE_QUALITY)
+                );
+            }
+            let version = details.labels[2];
+            let dc = CreateCompatibleDC(None);
+            for palette in [tokens.themes.light, tokens.themes.dark] {
+                about.set_about_palette(&tokens, palette);
+                SendMessageW(
+                    about.hwnd(),
+                    WM_CTLCOLORSTATIC,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(version.0 as isize)),
+                );
+                assert_eq!(GetTextColor(dc), colorref(palette.secondary));
+                assert_eq!(GetBkColor(dc), colorref(palette.window));
+            }
+            let _ = DeleteDC(dc);
             SendMessageW(about.content.rows[0].hwnd, BM_CLICK, None, None);
             action(&about, REPOSITORY);
             SendMessageW(about.content.rows[1].hwnd, BM_CLICK, None, None);

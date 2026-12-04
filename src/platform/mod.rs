@@ -521,6 +521,9 @@ impl App {
                     self.widget_dirty();
                     self.palette =
                         select_palette(&self.tokens, &self.theme, self.system_ui.as_ref());
+                    if let Some(surface) = &mut self.surface {
+                        surface.set_about_palette(&self.tokens, self.palette);
+                    }
                     if let Some(dialog) = &self.dialog {
                         dialog.set_palette(self.palette);
                     }
@@ -1226,6 +1229,9 @@ impl App {
         self.locale = config.ui.locale;
         self.config = config;
         self.palette = select_palette(&self.tokens, &self.theme, self.system_ui.as_ref());
+        if let Some(surface) = &mut self.surface {
+            surface.set_about_palette(&self.tokens, self.palette);
+        }
         self.close_settings();
         self.configure_widget();
         self.update_title();
@@ -1536,6 +1542,18 @@ fn select_palette(tokens: &Tokens, theme: &Theme, system: Option<&UISettings>) -
         tokens.themes.dark
     } else {
         tokens.themes.light
+    }
+}
+
+fn accent_text(palette: Palette, light: Palette, dark: Palette) -> Rgb {
+    if palette == light {
+        palette.card
+    } else if palette == dark {
+        palette.window
+    } else {
+        // SAFETY: GetSysColor reads the current Windows high-contrast foreground.
+        let raw = unsafe { GetSysColor(COLOR_HIGHLIGHTTEXT) };
+        Rgb(raw as u8, (raw >> 8) as u8, (raw >> 16) as u8)
     }
 }
 
