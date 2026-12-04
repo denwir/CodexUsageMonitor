@@ -1,5 +1,15 @@
 # Статус разработки
 
+## M6 — Подготовка первого релиза v0.1.0, 4 декабря 2026
+
+Исходный коммит кандидата — `ac538d9` в `main`. [Windows Quality Gate](https://github.com/denwir/CodexUsageMonitor/actions/runs/47387351131) и [Rust Security Audit](https://github.com/denwir/CodexUsageMonitor/actions/runs/47387350572) прошли на этом коммите. Обновление окна «О программе» из PR #11 было слито в ветку настроек, но в этот коммит `main` не вошло.
+
+По выбору владельца добавлены `LICENSE` и метаданные `GPL-3.0-only`. Изменены README и workflow `.github/workflows/release.yml`, добавлен скрипт `scripts/package-release.ps1`. [Решение D30](DECISIONS.md#d30--лицензия-и-состав-первого-релиза)
+
+На Windows x64 MSVC прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --offline --workspace --all-features --quiet` (44 теста) и release-сборка с демонстрационным запуском. На исходном коммите отдельно прошли шесть Windows-проб. В локальном ZIP проверены 92 записи, 43 комплекта уведомлений зависимостей, SHA-256 архива и EXE, соответствие ссылок README и заголовок Windows x64. Неверный тег отвергнут без создания пакета. Статус Authenticode — `NotSigned`.
+
+Локальный ZIP находится в `target/release-v0.1.0-ac538d9/candidate/`. SHA-256 — `dac67342db12af69f2fef322847730e0c7485e02a97afc369aa106b467fc4d80`. Для публичного выпуска остаются ручная матрица Windows, проверка живого провайдера с закрытым Codex Desktop и проверка workflow после включения изменений подготовки в `main`.
+
 ## M6 — Дизайн окна настроек, 4 декабря 2026
 
 Согласованный макет перенесён в окно Win32. Три секции используют общие светлую и тёмную палитры, системные цвета высокой контрастности и типографику Segoe UI Variable Text. Нативные поля, списки и кнопки получают шрифты по DPI. Изменены `src/platform/settings.rs`, `src/platform/settings/appearance.rs`, `src/platform/mod.rs`, `src/platform/menu/native.rs`, `src/ui/mod.rs`, `Cargo.toml` и `UI_SPEC.md`. В существующем пакете `windows` подключены константы стилей нативных подписей. [Решение D28](DECISIONS.md#d28--оформление-окна-настроек)

@@ -40,23 +40,13 @@ jobs:
         run: .\target\release\codex-usage-monitor.exe config.example.toml
       - name: Validate version and package
         shell: pwsh
-        run: |
-          $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $version = ($metadata.packages | Where-Object name -eq 'codex-usage-monitor').version
-          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag does not match Cargo.toml version" }
-          New-Item -ItemType Directory -Force dist
-          Copy-Item target/release/codex-usage-monitor.exe, config.example.toml, README.md dist/
-          $zip = "CodexUsageMonitor-$env:GITHUB_REF_NAME-windows-x64.zip"
-          Compress-Archive -Path dist/* -DestinationPath $zip
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  $zip" | Set-Content "$zip.sha256" -Encoding ascii
+        run: ./scripts/package-release.ps1 -Tag $env:GITHUB_REF_NAME -Executable ./target/release/codex-usage-monitor.exe -OutputDirectory ./dist
       - uses: actions/upload-artifact@v7
         with:
           name: release-package
           path: |
-            CodexUsageMonitor-*.zip
-            CodexUsageMonitor-*.zip.sha256
+            dist/CodexUsageMonitor-*.zip
+            dist/CodexUsageMonitor-*.zip.sha256
           if-no-files-found: error
   publish:
     needs: [audit, build]
