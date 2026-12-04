@@ -1,6 +1,9 @@
 use serde::{Deserialize, Deserializer, de::Error};
 
-use crate::domain::usage::{LimitBand, RemainingPercent, Thresholds};
+use crate::{
+    config::WidgetPosition,
+    domain::usage::{LimitBand, RemainingPercent, Thresholds},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rgb(pub u8, pub u8, pub u8);
@@ -148,6 +151,7 @@ pub(crate) fn place_widget(
     group: Rect,
     tray: Rect,
     occupied: &[Rect],
+    position: Option<WidgetPosition>,
 ) -> Option<Rect> {
     if dpi == 0 || !bar.contains(group) || !bar.contains(tray) {
         return None;
@@ -165,10 +169,12 @@ pub(crate) fn place_widget(
         };
         (bar.contains(region)
             && region.right <= tray.left
+            && !region.intersects(group)
             && !occupied.iter().any(|item| region.intersects(*item)))
         .then_some(region)
     };
-    fits(group.right + gap).or_else(|| {
+    let beside = || fits(group.right + gap);
+    let leading_edge = || {
         // Start/Search/Task View may be separate UIA elements immediately beside the app list.
         let mut leading_edge = group.left;
         while let Some(next) = occupied
@@ -184,8 +190,39 @@ pub(crate) fn place_widget(
         {
             leading_edge = next;
         }
-        fits(leading_edge - gap - width)
-    })
+        leading_edge
+    };
+    let before = || fits(leading_edge() - gap - width);
+    let in_row = || {
+        occupied
+            .iter()
+            .filter(|item| item.top < top + height && top < item.bottom)
+    };
+    match position {
+        None => beside().or_else(before),
+        Some(WidgetPosition::Beside) => std::iter::once(group.right + gap)
+            .chain(in_row().map(|item| item.right + gap))
+            .filter(|left| *left >= group.right + gap && *left + width + gap <= tray.left)
+            .filter_map(fits)
+            .min_by_key(|region| region.left),
+        Some(WidgetPosition::Before) => before(),
+        Some(WidgetPosition::Left) => {
+            let leading = leading_edge();
+            if leading <= bar.left + gap * 2 {
+                return beside();
+            }
+            std::iter::once(bar.left + gap)
+                .chain(in_row().map(|item| item.right + gap))
+                .filter(|left| *left >= bar.left + gap && *left + width + gap <= leading)
+                .filter_map(fits)
+                .min_by_key(|region| region.left)
+        }
+        Some(WidgetPosition::Right) => std::iter::once(tray.left - gap - width)
+            .chain(in_row().map(|item| item.left - gap - width))
+            .filter(|left| *left >= group.right + gap && *left + width + gap <= tray.left)
+            .filter_map(fits)
+            .max_by_key(|region| region.right),
+    }
 }
 
 pub(crate) fn fill_length(width: i32, value: Option<RemainingPercent>) -> i32 {
@@ -294,13 +331,13 @@ mod tests {
                 right: 0,
                 bottom: bar.bottom,
             };
-            let region = place_widget(&widget, dpi, bar, group, tray, &[]).unwrap();
+            let region = place_widget(&widget, dpi, bar, group, tray, &[], None).unwrap();
             assert_eq!((region.right, region.height()), (boundary, px(40, dpi)));
             let overlap = Rect {
                 left: boundary - 1,
                 ..tray
             };
-            let fallback = place_widget(&widget, dpi, bar, group, overlap, &[]).unwrap();
+            let fallback = place_widget(&widget, dpi, bar, group, overlap, &[], None).unwrap();
             assert_eq!(fallback.right, group.left - px(8, dpi));
             let search = Rect {
                 left: group.left - px(40, dpi),
@@ -312,23 +349,129 @@ mod tests {
                 right: search.left,
                 ..group
             };
-            let fallback =
-                place_widget(&widget, dpi, bar, group, tray, &[overlap, start, search]).unwrap();
+            let fallback = place_widget(
+                &widget,
+                dpi,
+                bar,
+                group,
+                tray,
+                &[overlap, start, search],
+                None,
+            )
+            .unwrap();
             assert_eq!(fallback.right, start.left - px(8, dpi));
             let blocked_left = Rect {
                 right: group.left - px(20, dpi),
                 ..bar
             };
             assert_eq!(
-                place_widget(&widget, dpi, bar, group, tray, &[overlap, blocked_left]),
+                place_widget(
+                    &widget,
+                    dpi,
+                    bar,
+                    group,
+                    tray,
+                    &[overlap, blocked_left],
+                    None
+                ),
                 None
             );
-            assert_eq!(place_widget(&widget, dpi, bar, bar, tray, &[]), None);
+            assert_eq!(place_widget(&widget, dpi, bar, bar, tray, &[], None), None);
         }
         assert_eq!(fill_length(52, None), 0);
         assert_eq!(fill_length(52, RemainingPercent::new(0.0)), 0);
         assert_eq!(fill_length(52, RemainingPercent::new(0.0001)), 1);
         assert_eq!(fill_length(52, RemainingPercent::new(100.0)), 52);
+    }
+
+    #[test]
+    fn places_each_preset_without_crossing_buttons_or_widgets() {
+        let tokens = Tokens::load().unwrap();
+        let bar = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 48,
+        };
+        let span = |left, right| Rect { left, right, ..bar };
+        let group = span(440, 650);
+        let tray = span(1040, 1200);
+        let occupied = [span(0, 80), span(400, 440), span(950, 1040)];
+        for (position, left) in [
+            (WidgetPosition::Left, 88),
+            (WidgetPosition::Right, 818),
+            (WidgetPosition::Before, 268),
+            (WidgetPosition::Beside, 658),
+        ] {
+            let placement = place_widget(
+                &tokens.widget,
+                96,
+                bar,
+                group,
+                tray,
+                &occupied,
+                Some(position),
+            );
+            assert_eq!(placement.unwrap().left, left);
+        }
+        let left_group = span(48, 350);
+        let start = [span(0, 48)];
+        assert_eq!(
+            place_widget(
+                &tokens.widget,
+                96,
+                bar,
+                left_group,
+                tray,
+                &start,
+                Some(WidgetPosition::Before)
+            ),
+            None
+        );
+        assert_eq!(
+            place_widget(
+                &tokens.widget,
+                96,
+                bar,
+                left_group,
+                tray,
+                &start,
+                Some(WidgetPosition::Left)
+            )
+            .unwrap()
+            .left,
+            358
+        );
+        let crowded = [span(654, 1040)];
+        let neighbor = [span(656, 755)];
+        assert_eq!(
+            place_widget(
+                &tokens.widget,
+                96,
+                bar,
+                group,
+                tray,
+                &neighbor,
+                Some(WidgetPosition::Beside)
+            )
+            .unwrap()
+            .left,
+            763,
+        );
+        for position in [WidgetPosition::Beside, WidgetPosition::Right] {
+            assert_eq!(
+                place_widget(
+                    &tokens.widget,
+                    96,
+                    bar,
+                    group,
+                    tray,
+                    &crowded,
+                    Some(position)
+                ),
+                None
+            );
+        }
     }
 
     #[test]

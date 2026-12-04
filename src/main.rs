@@ -26,6 +26,7 @@ fn main() -> ExitCode {
         eprintln!("codex-usage-monitor [--live | --tray] [--portable] [config.toml]");
         return ExitCode::FAILURE;
     }
+    let default_gui = cfg!(windows) && !live && explicit.is_none();
     let (config_path, (config, issue)) = if let Some(path) = explicit {
         let loaded = Config::load(&path);
         (Some(path), loaded)
@@ -56,9 +57,12 @@ fn main() -> ExitCode {
     if let Some(issue) = issue {
         eprintln!("Используются настройки по умолчанию ({issue:?}).");
     }
-    if tray {
+    if tray || default_gui {
         #[cfg(windows)]
         {
+            if !tray {
+                codex_usage_monitor::platform::detach_console();
+            }
             return match codex_usage_monitor::platform::run_tray(config, config_path) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {

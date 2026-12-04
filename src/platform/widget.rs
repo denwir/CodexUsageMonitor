@@ -19,6 +19,7 @@ use windows::{
 };
 
 use crate::{
+    config::WidgetPosition,
     domain::{
         state::Connection,
         usage::{LimitBand, RemainingPercent},
@@ -28,14 +29,51 @@ use crate::{
 
 use super::{
     Window, colorref,
-    taskbar::{Geometry, Hook, Scanner, TASKBAR_CLASS},
+    mouse_menu::MouseMenu,
+    taskbar::{
+        Geometry, Hook, Scanner, TASKBAR_CLASS, foreground_is_fullscreen, taskbar_still_in_place,
+    },
     value_text, wide,
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(100);
+const LAYOUT_GRACE: Duration = Duration::from_millis(250);
 const INTERVAL: Duration = Duration::from_millis(600);
 const MAX_AGE: Duration = Duration::from_millis(1200);
 const SAMPLES: i32 = 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Hover {
+    #[default]
+    Idle,
+    Waiting(Instant),
+    Open(Option<Instant>),
+    Blocked,
+}
+
+impl Hover {
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+
+    pub fn advance(self, now: Instant, over_bar: bool, over_popup: bool) -> Self {
+        match self {
+            Self::Blocked if over_bar => Self::Blocked,
+            Self::Open(_) if over_bar || over_popup => Self::Open(None),
+            Self::Open(None) => Self::Open(Some(now)),
+            Self::Open(Some(left)) if now.duration_since(left) < Duration::from_millis(250) => self,
+            Self::Waiting(entered) if over_bar => {
+                if now.duration_since(entered) >= Duration::from_millis(200) {
+                    Self::Open(None)
+                } else {
+                    self
+                }
+            }
+            Self::Idle if over_bar => Self::Waiting(now),
+            _ => Self::Idle,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Drawing {
@@ -45,6 +83,12 @@ struct Drawing {
     limits: [(Option<RemainingPercent>, LimitBand); 2],
     connection: Connection,
     interaction: Interaction,
+}
+
+impl Drawing {
+    fn same_surface(self, other: Self) -> bool {
+        self.region == other.region && self.dpi == other.dpi
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,18 +141,22 @@ fn pointer(region: Rect) -> Interaction {
 }
 
 pub(super) struct Overlay {
+    pub position: Option<WidgetPosition>,
     window: Window,
     _hooks: [Hook; 2],
+    mouse_menu: Option<MouseMenu>,
     scanner: Scanner,
     pending: bool,
     next_scan: Instant,
     changed: Instant,
-    geometry: Option<Geometry>,
+    layout_deadline: Option<Instant>,
+    geometry: Option<(Instant, Geometry)>,
+    background: Option<[Rgb; 5]>,
     drawing: Option<Drawing>,
 }
 
 impl Overlay {
-    pub fn new() -> Option<Self> {
+    pub fn new(owner: HWND, position: Option<WidgetPosition>) -> Option<Self> {
         // SAFETY: This is our private, non-activating window. Layered + transparent forwards
         // mouse input to windows below it, including while Explorer is changing its layout.
         let window = Window(unsafe {
@@ -134,13 +182,17 @@ impl Overlay {
         });
         let now = Instant::now();
         Some(Self {
+            position,
             window,
             _hooks: Hook::install()?,
+            mouse_menu: MouseMenu::install(owner),
             scanner: Scanner::start()?,
             pending: false,
             next_scan: now,
             changed: now,
+            layout_deadline: None,
             geometry: None,
+            background: None,
             drawing: None,
         })
     }
@@ -149,11 +201,64 @@ impl Overlay {
         let now = Instant::now();
         self.changed = now;
         self.next_scan = now + DEBOUNCE;
+        self.layout_deadline = None;
         self.geometry = None;
         self.hide();
     }
 
-    pub fn hide(&mut self) {
+    pub fn taskbar_changed(&mut self) {
+        self.clear_menu_target();
+        let now = Instant::now();
+        if self.layout_deadline.is_none() {
+            self.changed = now;
+            self.layout_deadline = Some(now + LAYOUT_GRACE);
+        }
+        self.next_scan = self.next_scan.min(now + DEBOUNCE);
+    }
+
+    pub fn foreground_changed(&mut self) {
+        match foreground_is_fullscreen() {
+            Some(true) => self.invalidate(),
+            None => self.taskbar_changed(),
+            Some(false) if self.geometry.is_none() => {
+                self.next_scan = self.next_scan.min(Instant::now());
+            }
+            Some(false) => self.restore_above_taskbar(),
+        }
+    }
+
+    fn restore_above_taskbar(&self) {
+        if self.drawing.is_none() {
+            return;
+        }
+        // SAFETY: Change only our owned window's Z-order, leaving the shell and focus alone.
+        unsafe {
+            let Ok(taskbar) = FindWindowW(TASKBAR_CLASS, None) else {
+                return;
+            };
+            if !IsWindowVisible(taskbar).as_bool()
+                || GetWindowLongPtrW(taskbar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0
+            {
+                return;
+            }
+            let preceding = GetWindow(taskbar, GW_HWNDPREV).unwrap_or(HWND_TOPMOST);
+            if preceding != self.window.0 {
+                let _ = SetWindowPos(
+                    self.window.0,
+                    Some(preceding),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+    }
+
+    fn hide(&mut self) {
+        self.clear_menu_target();
+        self.background = None;
         if self.drawing.take().is_some() {
             // SAFETY: The widget window is still live and belongs to this UI thread.
             unsafe {
@@ -163,10 +268,48 @@ impl Overlay {
     }
 
     pub fn anchor(&self) -> Option<Rect> {
+        if self
+            .layout_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return None;
+        }
         self.geometry
             .as_ref()
-            .filter(|geometry| geometry.scanned.elapsed() < MAX_AGE)?;
+            .filter(|(started, _)| started.elapsed() < MAX_AGE)?;
         self.drawing.map(|drawing| drawing.region)
+    }
+
+    fn menu_target(&self) -> Option<(Rect, Instant)> {
+        if self.layout_deadline.is_some() {
+            return None;
+        }
+        Some((self.anchor()?, self.geometry.as_ref()?.0 + MAX_AGE))
+    }
+
+    pub fn has_menu_target(&self, point: POINT) -> bool {
+        self.menu_target()
+            .is_some_and(|(area, _)| area.contains_point(point.x, point.y))
+    }
+
+    pub fn clear_menu_target(&self) {
+        if let Some(menu) = &self.mouse_menu {
+            menu.set_target(None);
+        }
+    }
+
+    fn update_menu_target(&self) {
+        if let Some(menu) = &self.mouse_menu {
+            menu.set_target(self.menu_target());
+        }
+    }
+
+    pub fn hover_anchor(&self, popup_open: bool) -> Option<Rect> {
+        self.drawing.filter(|drawing| {
+            drawing.interaction == Interaction::Hover
+                || (popup_open && drawing.interaction == Interaction::Pressed)
+        })?;
+        self.anchor()
     }
 
     pub fn tick(
@@ -176,37 +319,53 @@ impl Overlay {
         palette: Palette,
         limits: [(Option<RemainingPercent>, LimitBand); 2],
         connection: Connection,
-        suppressed: bool,
     ) {
         let now = Instant::now();
-        match self.scanner.result() {
-            Ok(geometry) => {
+        let rechecked = match self.scanner.result() {
+            Ok((started, geometry)) => {
                 self.pending = false;
-                self.geometry = geometry.filter(|g| g.scanned >= self.changed);
+                if started >= self.changed
+                    && (geometry.is_some() || !self.can_keep_taskbar_position())
+                {
+                    self.geometry = geometry.map(|geometry| (started, geometry));
+                    self.layout_deadline = None;
+                    true
+                } else {
+                    if started < self.changed {
+                        self.next_scan = self.next_scan.min(now + DEBOUNCE);
+                    }
+                    false
+                }
             }
             Err(TryRecvError::Disconnected) => {
                 self.geometry = None;
                 self.hide();
                 return;
             }
-            Err(TryRecvError::Empty) => {}
-        }
-        if suppressed {
-            self.hide();
-            return;
-        }
+            Err(TryRecvError::Empty) => false,
+        };
         if !self.pending && now >= self.next_scan {
             self.pending = self.scanner.request();
             self.next_scan = now + INTERVAL;
         }
-        let candidate = self.geometry.as_ref().and_then(|g| {
-            // SAFETY: These local queries synchronously inspect the current foreground HWND.
-            if now.duration_since(g.scanned) >= MAX_AGE
-                || unsafe { GetForegroundWindow().0 as isize } != g.foreground
-            {
+        let geometry_expired = self.geometry.as_ref().is_some_and(|(started, _)| {
+            now.duration_since(*started) >= MAX_AGE
+                || self.layout_deadline.is_some_and(|deadline| now >= deadline)
+        });
+        let keep_drawing = geometry_expired && self.can_keep_taskbar_position();
+        let candidate = self.geometry.as_ref().and_then(|(_, g)| {
+            if geometry_expired && !keep_drawing {
                 return None;
             }
-            let region = place_widget(widget, g.dpi, g.bar, g.group, g.tray, &g.occupied)?;
+            let region = place_widget(
+                widget,
+                g.dpi,
+                g.bar,
+                g.group,
+                g.tray,
+                &g.occupied,
+                self.position,
+            )?;
             Some(Drawing {
                 region,
                 dpi: g.dpi,
@@ -217,34 +376,47 @@ impl Overlay {
             })
         });
         if self.drawing == candidate {
-            return;
-        }
-        if let Some(candidate) = candidate
-            && self.drawing.is_some_and(|old| {
-                Drawing {
-                    interaction: candidate.interaction,
-                    ..old
-                } == candidate
-            })
-        {
-            if paint(self.window.0, widget, font, candidate).is_some() {
-                self.drawing = Some(candidate);
-            } else {
-                self.hide();
+            if rechecked || keep_drawing {
+                self.restore_above_taskbar();
             }
+            self.update_menu_target();
             return;
         }
-        self.hide();
-        if let Some(candidate) = candidate
-            && readable(candidate)
-            && paint(self.window.0, widget, font, candidate).is_some()
+        let Some(candidate) = candidate else {
+            self.hide();
+            return;
+        };
+        let same_surface = self.drawing.is_some_and(|old| old.same_surface(candidate));
+        if !same_surface {
+            self.hide();
+            self.background = taskbar_background(candidate.region);
+        }
+        if !self
+            .background
+            .is_some_and(|background| readable(candidate, background))
+            || paint(self.window.0, widget, font, candidate).is_none()
         {
+            self.hide();
+            return;
+        }
+        if !same_surface {
             // SAFETY: The layered surface is populated and the window does not activate.
             unsafe {
                 let _ = ShowWindow(self.window.0, SW_SHOWNOACTIVATE);
             }
-            self.drawing = Some(candidate);
         }
+        self.drawing = Some(candidate);
+        self.restore_above_taskbar();
+        self.update_menu_target();
+    }
+
+    fn can_keep_taskbar_position(&self) -> bool {
+        // Explorer can withhold UI Automation geometry throughout its context menu.
+        self.drawing.is_some()
+            && self
+                .geometry
+                .as_ref()
+                .is_some_and(|(_, geometry)| taskbar_still_in_place(geometry.bar))
     }
 }
 
@@ -308,49 +480,51 @@ impl Drop for Selected {
     }
 }
 
-fn readable(drawing: Drawing) -> bool {
-    let Some(screen) = Screen::acquire() else {
-        return false;
-    };
-    // SAFETY: The three sampled pixels are inside the proposed taskbar rectangle and no
-    // image data is retained. Sample only while the widget is hidden.
+fn taskbar_background(region: Rect) -> Option<[Rgb; 5]> {
+    let screen = Screen::acquire()?;
+    // SAFETY: The samples are inside the proposed rectangle. The widget is hidden.
     unsafe {
-        let Ok(taskbar) = FindWindowW(TASKBAR_CLASS, None) else {
-            return false;
-        };
-        let left = drawing.region.left + 2;
-        let right = drawing.region.right - 3;
-        let top = drawing.region.top + 2;
-        let bottom = drawing.region.bottom - 3;
-        for (x, y) in [
+        let taskbar = FindWindowW(TASKBAR_CLASS, None).ok()?;
+        let left = region.left + 2;
+        let right = region.right - 3;
+        let top = region.top + 2;
+        let bottom = region.bottom - 3;
+        let mut samples = [Rgb(0, 0, 0); 5];
+        for (sample, (x, y)) in samples.iter_mut().zip([
             (left, top),
             (right, top),
             (left, bottom),
             (right, bottom),
             ((left + right) / 2, (top + bottom) / 2),
-        ] {
+        ]) {
             if GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != taskbar {
-                return false;
+                return None;
             }
             let raw = GetPixel(screen.0, x, y).0;
             if raw == u32::MAX {
-                return false;
+                return None;
             }
-            let background = Rgb(raw as u8, (raw >> 8) as u8, (raw >> 16) as u8);
-            if [drawing.palette.text, drawing.palette.secondary]
-                .into_iter()
-                .any(|color| contrast(background, color) < 4.5)
-            {
+            *sample = Rgb(raw as u8, (raw >> 8) as u8, (raw >> 16) as u8);
+        }
+        Some(samples)
+    }
+}
+
+fn readable(drawing: Drawing, samples: [Rgb; 5]) -> bool {
+    for background in samples {
+        if [drawing.palette.text, drawing.palette.secondary]
+            .into_iter()
+            .any(|color| contrast(background, color) < 4.5)
+        {
+            return false;
+        }
+        for (_, band) in drawing.limits {
+            let minimum = match band {
+                LimitBand::Exhausted | LimitBand::Unknown => 4.5,
+                _ => 3.0,
+            };
+            if contrast(background, drawing.palette.band(band)) < minimum {
                 return false;
-            }
-            for (_, band) in drawing.limits {
-                let minimum = match band {
-                    LimitBand::Exhausted | LimitBand::Unknown => 4.5,
-                    _ => 3.0,
-                };
-                if contrast(background, drawing.palette.band(band)) < minimum {
-                    return false;
-                }
             }
         }
     }
@@ -665,6 +839,22 @@ mod tests {
     use crate::ui::Tokens;
 
     #[test]
+    fn hover_waits_and_allows_crossing_to_the_popup() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let waiting = Hover::Idle.advance(start, true, false);
+        assert_eq!(waiting.advance(at(199), true, false), waiting);
+        assert_eq!(waiting.advance(at(199), false, false), Hover::Idle);
+        let open = waiting.advance(at(200), true, false);
+        assert!(open.is_open());
+        let crossing_gap = open.advance(at(300), false, false);
+        assert_eq!(crossing_gap.advance(at(450), false, true), open);
+        assert_eq!(crossing_gap.advance(at(550), false, false), Hover::Idle);
+        assert_eq!(Hover::Blocked.advance(at(550), true, false), Hover::Blocked);
+        assert_eq!(Hover::Blocked.advance(at(550), false, false), Hover::Idle);
+    }
+
+    #[test]
     fn downsampling_preserves_transparency_and_antialiases_edges() {
         let ink = [245, 245, 245, 255];
         let clear = [0; 4];
@@ -767,6 +957,19 @@ mod tests {
                     connection: Connection::Online,
                     interaction: Interaction::Hover,
                 };
+                let updated = Drawing {
+                    limits: [
+                        (RemainingPercent::new(50.0), LimitBand::Healthy),
+                        (None, LimitBand::Unknown),
+                    ],
+                    interaction: Interaction::Pressed,
+                    ..drawing
+                };
+                assert!(drawing != updated && drawing.same_surface(updated));
+                assert!(!drawing.same_surface(Drawing {
+                    dpi: dpi + 1,
+                    ..updated
+                }));
                 assert_eq!(
                     paint(window.0, &tokens.widget, &tokens.font, drawing),
                     Some(())

@@ -17,7 +17,7 @@ use windows::{
     core::w,
 };
 
-use super::{Apartment, CLASS, WIDGET_DIRTY, as_rect};
+use super::{Apartment, CLASS, WIDGET_DIRTY, WIDGET_FOREGROUND, as_rect};
 use crate::ui::Rect;
 
 pub(super) const TASKBAR_CLASS: windows::core::PCWSTR = w!("Shell_TrayWnd");
@@ -28,13 +28,11 @@ pub(super) struct Geometry {
     pub tray: Rect,
     pub occupied: Vec<Rect>,
     pub dpi: u32,
-    pub scanned: Instant,
-    pub foreground: isize,
 }
 
 pub(super) struct Scanner {
     requests: SyncSender<()>,
-    results: Receiver<Option<Geometry>>,
+    results: Receiver<(Instant, Option<Geometry>)>,
 }
 
 impl Scanner {
@@ -46,7 +44,8 @@ impl Scanner {
             .spawn(move || {
                 if let Some((_apartment, automation)) = automation() {
                     while receive.recv().is_ok() {
-                        if publish.send(scan(&automation)).is_err() {
+                        let started = Instant::now();
+                        if publish.send((started, scan(&automation))).is_err() {
                             break;
                         }
                     }
@@ -60,7 +59,7 @@ impl Scanner {
         self.requests.try_send(()).is_ok()
     }
 
-    pub fn result(&self) -> Result<Option<Geometry>, TryRecvError> {
+    pub fn result(&self) -> Result<(Instant, Option<Geometry>), TryRecvError> {
         self.results.try_recv()
     }
 }
@@ -77,12 +76,10 @@ fn automation() -> Option<(Apartment, IUIAutomation)> {
 }
 
 fn scan(automation: &IUIAutomation) -> Option<Geometry> {
-    let scanned = Instant::now();
     // SAFETY: No pointers cross threads. Native geometry is copied before sending a snapshot.
     unsafe {
         let hwnd = FindWindowW(TASKBAR_CLASS, None).ok()?;
-        let foreground = foreground_if_allowed()?;
-        if !IsWindowVisible(hwnd).as_bool() {
+        if !shell_allows_overlay() || !IsWindowVisible(hwnd).as_bool() {
             return None;
         }
         let mut appbar = APPBARDATA {
@@ -182,7 +179,7 @@ fn scan(automation: &IUIAutomation) -> Option<Geometry> {
             occupied.push(bounds);
         }
         GetWindowRect(hwnd, &mut actual).ok()?;
-        if as_rect(actual) != bar || foreground_if_allowed()? != foreground {
+        if as_rect(actual) != bar || !shell_allows_overlay() {
             return None;
         }
         Some(Geometry {
@@ -191,19 +188,40 @@ fn scan(automation: &IUIAutomation) -> Option<Geometry> {
             tray: tray?,
             occupied,
             dpi: GetDpiForWindow(hwnd),
-            scanned,
-            foreground,
         })
     }
 }
 
-fn foreground_if_allowed() -> Option<isize> {
+fn shell_allows_overlay() -> bool {
+    // SAFETY: This reads the shell's current notification state without changing it.
+    let state = unsafe { SHQueryUserNotificationState() }.ok();
+    matches!(state, Some(QUNS_ACCEPTS_NOTIFICATIONS | QUNS_QUIET_TIME))
+        && foreground_is_fullscreen() == Some(false)
+}
+
+pub(super) fn taskbar_still_in_place(bar: Rect) -> bool {
+    // SAFETY: These queries inspect the live shell window and never change its state.
+    unsafe {
+        let Ok(taskbar) = FindWindowW(TASKBAR_CLASS, None) else {
+            return false;
+        };
+        let mut actual = RECT::default();
+        let mut appbar = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == taskbar
+            && IsWindowVisible(taskbar).as_bool()
+            && GetWindowRect(taskbar, &mut actual).is_ok()
+            && as_rect(actual) == bar
+            && SHAppBarMessage(ABM_GETSTATE, &mut appbar) & ABS_AUTOHIDE as usize == 0
+            && shell_allows_overlay()
+    }
+}
+
+pub(super) fn foreground_is_fullscreen() -> Option<bool> {
     // SAFETY: All screen-query arguments are valid and none of the handles are retained.
     unsafe {
-        let state = SHQueryUserNotificationState().ok()?;
-        if state != QUNS_ACCEPTS_NOTIFICATIONS && state != QUNS_QUIET_TIME {
-            return None;
-        }
         let hwnd = GetForegroundWindow();
         if hwnd.is_invalid() {
             return None;
@@ -220,10 +238,7 @@ fn foreground_if_allowed() -> Option<isize> {
         )
         .ok()
         .ok()?;
-        if as_rect(window).contains(as_rect(monitor.rcMonitor)) {
-            return None;
-        }
-        Some(hwnd.0 as isize)
+        Some(as_rect(window).contains(as_rect(monitor.rcMonitor)))
     }
 }
 
@@ -273,23 +288,34 @@ unsafe extern "system" fn event(
 ) {
     // SAFETY: This callback runs out of context, sends only a scalar window message, and never unwinds.
     unsafe {
-        let changed = event_type == EVENT_SYSTEM_FOREGROUND
-            || (!hwnd.is_invalid()
-                && matches!(
-                    event_type,
-                    EVENT_OBJECT_CREATE
-                        | EVENT_OBJECT_DESTROY
-                        | EVENT_OBJECT_SHOW
-                        | EVENT_OBJECT_HIDE
-                        | EVENT_OBJECT_REORDER
-                        | EVENT_OBJECT_LOCATIONCHANGE
-                )
-                && ((object == OBJID_WINDOW.0 && hwnd == GetForegroundWindow())
-                    || ((object == OBJID_WINDOW.0 || object == OBJID_CLIENT.0)
-                        && FindWindowW(TASKBAR_CLASS, None)
-                            .is_ok_and(|bar| hwnd == bar || GetAncestor(hwnd, GA_ROOT) == bar))));
-        if changed && let Ok(owner) = FindWindowW(CLASS, None) {
-            let _ = PostMessageW(Some(owner), WIDGET_DIRTY, WPARAM(0), LPARAM(0));
+        let message = if event_type == EVENT_SYSTEM_FOREGROUND {
+            WIDGET_FOREGROUND
+        } else if !hwnd.is_invalid()
+            && matches!(
+                event_type,
+                EVENT_OBJECT_CREATE
+                    | EVENT_OBJECT_DESTROY
+                    | EVENT_OBJECT_SHOW
+                    | EVENT_OBJECT_HIDE
+                    | EVENT_OBJECT_REORDER
+                    | EVENT_OBJECT_LOCATIONCHANGE
+            )
+            && (object == OBJID_WINDOW.0 || object == OBJID_CLIENT.0)
+            && FindWindowW(TASKBAR_CLASS, None)
+                .is_ok_and(|bar| hwnd == bar || GetAncestor(hwnd, GA_ROOT) == bar)
+        {
+            WIDGET_DIRTY
+        } else if event_type == EVENT_OBJECT_LOCATIONCHANGE
+            && !hwnd.is_invalid()
+            && object == OBJID_WINDOW.0
+            && hwnd == GetForegroundWindow()
+        {
+            WIDGET_FOREGROUND
+        } else {
+            return;
+        };
+        if let Ok(owner) = FindWindowW(CLASS, None) {
+            let _ = PostMessageW(Some(owner), message, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -297,7 +323,10 @@ unsafe extern "system" fn event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{Tokens, place_widget, px};
+    use crate::{
+        config::WidgetPosition,
+        ui::{Tokens, place_widget, px},
+    };
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
@@ -326,6 +355,7 @@ mod tests {
             geometry.group,
             geometry.tray,
             &geometry.occupied,
+            None,
         );
         println!(
             "Taskbar DPI {}, first right-hand obstacle {} px away, needed {} px, widget placement: {}",
@@ -338,6 +368,32 @@ mod tests {
                 "hidden"
             }
         );
+        for position in [
+            WidgetPosition::Left,
+            WidgetPosition::Right,
+            WidgetPosition::Before,
+            WidgetPosition::Beside,
+        ] {
+            let candidate = place_widget(
+                &tokens.widget,
+                geometry.dpi,
+                geometry.bar,
+                geometry.group,
+                geometry.tray,
+                &geometry.occupied,
+                Some(position),
+            );
+            println!("{position:?}: {candidate:?}");
+            if let Some(candidate) = candidate {
+                assert!(geometry.bar.contains(candidate));
+                assert!(
+                    !geometry
+                        .occupied
+                        .iter()
+                        .any(|item| item.intersects(candidate))
+                );
+            }
+        }
         assert!(geometry.bar.contains(geometry.group));
         assert!(geometry.bar.contains(geometry.tray));
     }
