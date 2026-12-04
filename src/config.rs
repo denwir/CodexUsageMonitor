@@ -22,6 +22,7 @@ pub struct UiConfig {
     pub theme: Theme,
     pub mode: Mode,
     pub locale: Locale,
+    pub position: Option<WidgetPosition>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -39,6 +40,15 @@ pub enum Mode {
     #[default]
     Auto,
     Tray,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WidgetPosition {
+    Left,
+    Right,
+    Before,
+    Beside,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

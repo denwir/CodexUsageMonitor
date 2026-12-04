@@ -2,12 +2,17 @@ use std::{
     ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
 };
 
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, GetSysColorBrush},
+        Graphics::Gdi::{
+            COLOR_WINDOW, DEFAULT_GUI_FONT, GetMonitorInfoW, GetStockObject, GetSysColorBrush,
+            MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
@@ -20,7 +25,7 @@ use windows::{
 
 use super::{CLOSE_SETTINGS, SAVE_SETTINGS, Window, popup::local, wide};
 use crate::{
-    config::{Config, Locale, Mode, Theme},
+    config::{Config, Locale, Mode, Theme, WidgetPosition},
     ui::px,
 };
 
@@ -36,8 +41,109 @@ const NOTIFICATIONS: usize = 2108;
 const EXECUTABLE: usize = 2109;
 const APPLY: usize = 2110;
 const CANCEL: usize = 2111;
+const POSITION: usize = 2112;
+const POSITIONS: [Option<WidgetPosition>; 5] = [
+    None,
+    Some(WidgetPosition::Left),
+    Some(WidgetPosition::Right),
+    Some(WidgetPosition::Before),
+    Some(WidgetPosition::Beside),
+];
 
 pub(super) struct Dialog(Window);
+
+pub(super) struct Placement {
+    pub point: Option<POINT>,
+    path: Option<PathBuf>,
+    writer: Option<(mpsc::Sender<POINT>, thread::JoinHandle<()>)>,
+}
+
+impl Placement {
+    pub fn load(config: Option<&Path>) -> Self {
+        let path = config.map(|path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".window-position");
+            PathBuf::from(name)
+        });
+        let point = path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|value| {
+                let (x, y) = value.trim().split_once(' ')?;
+                Some(POINT {
+                    x: x.parse().ok()?,
+                    y: y.parse().ok()?,
+                })
+            });
+        Self {
+            point,
+            path,
+            writer: None,
+        }
+    }
+
+    pub fn remember(&mut self, point: POINT) {
+        if self.point == Some(point) {
+            return;
+        }
+        self.point = Some(point);
+        if self.writer.is_none()
+            && let Some(path) = self.path.clone()
+        {
+            let (send, receive) = mpsc::channel::<POINT>();
+            if let Ok(task) = thread::Builder::new()
+                .name("settings-position".into())
+                .spawn(move || {
+                    for point in receive {
+                        let _ = save_position(&path, point.x, point.y);
+                    }
+                })
+            {
+                self.writer = Some((send, task));
+            }
+        }
+        if let Some((send, _)) = &self.writer {
+            let _ = send.send(point);
+        }
+    }
+}
+
+impl Drop for Placement {
+    fn drop(&mut self) {
+        if let Some((send, task)) = self.writer.take() {
+            drop(send);
+            let _ = task.join();
+        }
+    }
+}
+
+fn save_position(path: &Path, x: i32, y: i32) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    writeln!(temp, "{x} {y}")?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+fn window_origin(work: RECT, width: i32, height: i32, saved: Option<POINT>) -> POINT {
+    let right = (work.right - width).max(work.left);
+    let bottom = (work.bottom - height).max(work.top);
+    saved.map_or(
+        POINT {
+            x: work.left + (right - work.left) / 2,
+            y: work.top + (bottom - work.top) / 2,
+        },
+        |point| POINT {
+            x: point.x.clamp(work.left, right),
+            y: point.y.clamp(work.top, bottom),
+        },
+    )
+}
 
 impl Dialog {
     pub fn hwnd(&self) -> HWND {
@@ -52,7 +158,24 @@ impl Dialog {
         }
     }
 
-    pub fn open(owner: HWND, config: &Config, path: Option<&Path>) -> Result<Self> {
+    pub fn position(&self) -> Option<POINT> {
+        // SAFETY: The window is owned by the UI thread and the output buffer is valid.
+        unsafe {
+            let mut rect = RECT::default();
+            GetWindowRect(self.hwnd(), &mut rect).ok()?;
+            Some(POINT {
+                x: rect.left,
+                y: rect.top,
+            })
+        }
+    }
+
+    pub fn open(
+        owner: HWND,
+        config: &Config,
+        path: Option<&Path>,
+        saved: Option<POINT>,
+    ) -> Result<Self> {
         let t = |ru, en| local(&config.ui.locale, ru, en);
         // SAFETY: HWND creation, class registration and synchronous control messages
         // are confined to the owner thread and all string buffers outlive the calls.
@@ -69,30 +192,56 @@ impl Dialog {
             if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err(Error::from_thread());
             }
-            let dpi = GetDpiForWindow(owner).max(96);
-            let style = WS_CAPTION | WS_SYSMENU;
-            let mut bounds = RECT {
-                right: px(620, dpi),
-                bottom: px(420, dpi),
+            let target = saved
+                .map(|point| MonitorFromPoint(point, MONITOR_DEFAULTTONULL))
+                .filter(|monitor| !monitor.is_invalid());
+            let monitor = target
+                .unwrap_or_else(|| MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY));
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            AdjustWindowRectExForDpi(&mut bounds, style, false, WS_EX_DLGMODALFRAME, dpi)?;
+            GetMonitorInfoW(monitor, &mut info).ok()?;
+            let style = WS_CAPTION | WS_SYSMENU;
             let title = wide(t("Настройки Codex Usage", "Codex Usage settings"));
             let hwnd = CreateWindowExW(
                 WS_EX_DLGMODALFRAME,
                 CLASS,
                 PCWSTR(title.as_ptr()),
                 style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                bounds.right - bounds.left,
-                bounds.bottom - bounds.top,
+                info.rcWork.left,
+                info.rcWork.top,
+                1,
+                1,
                 Some(owner),
                 None,
                 Some(module),
                 None,
             )?;
             let window = Window(hwnd);
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let mut bounds = RECT {
+                right: px(620, dpi),
+                bottom: px(420, dpi),
+                ..Default::default()
+            };
+            AdjustWindowRectExForDpi(&mut bounds, style, false, WS_EX_DLGMODALFRAME, dpi)?;
+            let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+            let position = window_origin(
+                info.rcWork,
+                width,
+                height,
+                saved.filter(|_| target.is_some()),
+            );
+            SetWindowPos(
+                hwnd,
+                None,
+                position.x,
+                position.y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
             let font = GetStockObject(DEFAULT_GUI_FONT);
             let control = |class, text: &[u16], id, style: WINDOW_STYLE, pos: [i32; 4]| {
                 let [x, y, width, height] = pos.map(|dip| px(dip, dpi));
@@ -126,8 +275,8 @@ impl Dialog {
                     w!("COMBOBOX"),
                     &[0],
                     id,
-                    WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                    [x, y + 19, 270, 108],
+                    WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+                    [x, y + 19, 270, 130],
                 )?;
                 for option in options {
                     let text = wide(option);
@@ -161,10 +310,35 @@ impl Dialog {
                 Ok(())
             };
             let first = combo(
+                MODE,
+                t("Режим показа", "Display mode"),
+                22,
+                17,
+                &["Dual Bar", t("Только трей", "Tray only")],
+                usize::from(config.ui.mode == Mode::Tray),
+            )?;
+            combo(
+                POSITION,
+                t("Положение Dual Bar", "Dual Bar position"),
+                324,
+                17,
+                &[
+                    t("Автоматически", "Automatic"),
+                    t("Слева", "Left"),
+                    t("Справа", "Right"),
+                    t("Перед значками", "Before app icons"),
+                    t("Рядом со значками", "Beside app icons"),
+                ],
+                POSITIONS
+                    .iter()
+                    .position(|position| *position == config.ui.position)
+                    .unwrap_or(0),
+            )?;
+            combo(
                 THEME,
                 t("Тема", "Theme"),
                 22,
-                17,
+                72,
                 &[
                     t("Системная", "System"),
                     t("Светлая", "Light"),
@@ -177,29 +351,12 @@ impl Dialog {
                 },
             )?;
             combo(
-                MODE,
-                t("Режим показа", "Display mode"),
-                324,
-                17,
-                &[t("Авто", "Auto"), t("Трей", "Tray")],
-                usize::from(config.ui.mode == Mode::Tray),
-            )?;
-            combo(
                 LANGUAGE,
                 t("Язык", "Language"),
-                22,
+                324,
                 72,
                 &["Русский", "English"],
                 usize::from(config.ui.locale == Locale::English),
-            )?;
-            edit(
-                INTERVAL,
-                t("Обновление, секунд", "Refresh interval in seconds"),
-                &wide(&config.provider.refresh_seconds.to_string()),
-                324,
-                72,
-                270,
-                true,
             )?;
             edit(
                 WARNING,
@@ -219,6 +376,15 @@ impl Dialog {
                 270,
                 true,
             )?;
+            edit(
+                INTERVAL,
+                t("Обновление, секунд", "Refresh interval in seconds"),
+                &wide(&config.provider.refresh_seconds.to_string()),
+                22,
+                179,
+                270,
+                true,
+            )?;
             checkbox(
                 NOTIFICATIONS,
                 t(
@@ -227,7 +393,7 @@ impl Dialog {
                 ),
                 config.general.notifications,
                 22,
-                179,
+                234,
             )?;
             checkbox(
                 AUTOSTART,
@@ -237,7 +403,7 @@ impl Dialog {
                 ),
                 config.general.autostart,
                 324,
-                179,
+                234,
             )?;
             let cli: Vec<_> = config
                 .provider
@@ -255,7 +421,7 @@ impl Dialog {
                 ),
                 &cli,
                 22,
-                218,
+                272,
                 572,
                 false,
             )?;
@@ -265,14 +431,7 @@ impl Dialog {
                     t("Конфигурация", "Configuration"),
                     path.map_or_else(|| "—".into(), |p| p.display().to_string())
                 ),
-                [22, 279, 572, 33],
-            )?;
-            label(
-                t(
-                    "Авто показывает Dual Bar при свободном месте. Трей доступен всегда.",
-                    "Auto shows Dual Bar when space permits. The tray remains available.",
-                ),
-                [22, 318, 572, 35],
+                [22, 326, 572, 33],
             )?;
             control(
                 w!("BUTTON"),
@@ -331,6 +490,7 @@ impl Dialog {
             } else {
                 Mode::Auto
             };
+            next.ui.position = *POSITIONS.get(choice(POSITION)? as usize).ok_or(invalid)?;
             next.ui.locale = if choice(LANGUAGE)? == 1 {
                 Locale::English
             } else {
@@ -370,4 +530,35 @@ unsafe extern "system" fn dialog_proc(
         }
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_position_survives_restart_and_stays_in_the_work_area() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let mut placement = Placement::load(Some(&config));
+        assert_eq!(
+            window_origin(work, 620, 420, placement.point),
+            POINT { x: -1270, y: 310 }
+        );
+        placement.remember(POINT { x: -850, y: 900 });
+        drop(placement);
+        let restored = Placement::load(Some(&config));
+        assert_eq!(restored.point, Some(POINT { x: -850, y: 900 }));
+        assert_eq!(
+            window_origin(work, 620, 420, restored.point),
+            POINT { x: -850, y: 620 }
+        );
+        assert!(!config.exists());
+    }
 }

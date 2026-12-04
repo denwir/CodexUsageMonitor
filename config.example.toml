@@ -1,6 +1,7 @@
 [ui]
 theme = "system"
 mode = "auto"
+# position = "beside" # left, right, before, beside; omit for automatic placement
 locale = "ru-RU"
 
 [provider]

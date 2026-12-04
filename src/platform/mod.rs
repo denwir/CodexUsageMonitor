@@ -1,5 +1,6 @@
 mod autostart;
 mod live;
+mod mouse_menu;
 mod popup;
 mod settings;
 mod taskbar;
@@ -56,7 +57,7 @@ use self::{
     live::Live,
     popup::{Frame, Renderer, local},
     tray::Tray,
-    widget::Overlay,
+    widget::{Hover, Overlay},
 };
 
 const CLASS: PCWSTR = w!("CodexUsageMonitor.TrayPopup");
@@ -66,6 +67,8 @@ const SAVE_SETTINGS: u32 = WM_APP + 3;
 const CLOSE_SETTINGS: u32 = WM_APP + 4;
 const WIDGET_DIRTY: u32 = WM_APP + 5;
 const USAGE_CHANGED: u32 = WM_APP + 6;
+const WIDGET_FOREGROUND: u32 = WM_APP + 7;
+const WIDGET_CONTEXT_MENU: u32 = WM_APP + 8;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY; // ShellAPI.h macro
 const OPEN: usize = 1001;
 const REFRESH: usize = 1002;
@@ -125,6 +128,13 @@ impl Drop for Menu {
         unsafe {
             let _ = DestroyMenu(self.0);
         }
+    }
+}
+
+pub fn detach_console() {
+    // SAFETY: FreeConsole only detaches the current process.
+    unsafe {
+        let _ = windows::Win32::System::Console::FreeConsole();
     }
 }
 
@@ -229,7 +239,9 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             requested_resets: [None; 2],
             dpi: GetDpiForWindow(hwnd).max(96),
             showing: false,
+            hover: Hover::Idle,
             popup_anchor: None,
+            settings_placement: settings::Placement::load(config_path.as_deref()),
             config_path,
             config,
             dialog: None,
@@ -245,6 +257,7 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         let _attachment = Attachment(hwnd);
         app.borrow_mut().configure_widget();
         let result = message_loop(hwnd, &app);
+        app.borrow_mut().close_settings();
         let _ = KillTimer(Some(hwnd), AGE_TIMER);
         let _ = KillTimer(Some(hwnd), SAVE_TIMER);
         let _ = KillTimer(Some(hwnd), WIDGET_TIMER);
@@ -285,7 +298,7 @@ unsafe fn message_loop(hwnd: HWND, state: &RefCell<App>) -> Result<()> {
                     CLOSE_SETTINGS => {
                         let mut app = state.borrow_mut();
                         if app.pending.is_none() {
-                            app.dialog = None;
+                            app.close_settings();
                         }
                         continue;
                     }
@@ -376,10 +389,12 @@ struct App {
     requested_resets: [Option<SystemTime>; 2],
     dpi: u32,
     showing: bool,
+    hover: Hover,
     popup_anchor: Option<Rect>,
     config_path: Option<PathBuf>,
     config: Config,
     dialog: Option<settings::Dialog>,
+    settings_placement: settings::Placement,
     pending: Option<thread::JoinHandle<std::result::Result<Config, String>>>,
     crossings: Crossings,
     overlay: Option<Overlay>,
@@ -426,7 +441,29 @@ impl App {
                     }
                 }
                 WM_TIMER if wparam.0 == WIDGET_TIMER => self.tick_widget(),
-                WIDGET_DIRTY => self.widget_dirty(),
+                WIDGET_DIRTY => {
+                    if let Some(widget) = &mut self.overlay {
+                        widget.taskbar_changed();
+                    }
+                }
+                WIDGET_FOREGROUND => {
+                    if let Some(widget) = &mut self.overlay {
+                        widget.foreground_changed();
+                    }
+                }
+                WIDGET_CONTEXT_MENU => {
+                    let point = POINT {
+                        x: wparam.0 as i32,
+                        y: lparam.0 as i32,
+                    };
+                    if self
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|widget| widget.has_menu_target(point))
+                    {
+                        self.context_menu(point);
+                    }
+                }
                 WM_TIMECHANGE => {
                     self.sync_usage();
                     self.refresh_if_due();
@@ -614,12 +651,14 @@ impl App {
     }
 
     fn show(&mut self) -> Result<()> {
+        self.hover = Hover::Idle;
         if !self.showing {
             self.popup_anchor = self.overlay.as_ref().and_then(Overlay::anchor);
         }
-        if let Some(widget) = &mut self.overlay {
-            widget.hide();
-        }
+        self.show_popup(true)
+    }
+
+    fn show_popup(&mut self, activate: bool) -> Result<()> {
         self.refresh_if_due();
         self.position()?;
         if self.renderer.is_none() {
@@ -630,8 +669,10 @@ impl App {
         unsafe {
             self.showing = true;
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(Some(self.refresh));
+            if activate {
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetFocus(Some(self.refresh));
+            }
         }
         self.invalidate();
         Ok(())
@@ -639,6 +680,9 @@ impl App {
 
     fn hide(&mut self) {
         if self.showing {
+            if self.hover.is_open() {
+                self.hover = Hover::Blocked;
+            }
             self.showing = false;
             if let Some(renderer) = &mut self.renderer {
                 renderer.reset_surface();
@@ -742,6 +786,9 @@ impl App {
 
     fn context_menu(&mut self, mut point: POINT) {
         self.hide();
+        if let Some(widget) = &self.overlay {
+            widget.clear_menu_target();
+        }
         // SAFETY: The menu is private to this window and lives throughout TrackPopupMenu.
         unsafe {
             if point.x == -1 && point.y == -1 {
@@ -789,9 +836,6 @@ impl App {
             REFRESH => self.live.request_refresh(),
             SETTINGS => {
                 self.hide();
-                if let Some(widget) = &mut self.overlay {
-                    widget.hide();
-                }
                 if let Some(dialog) = &self.dialog {
                     dialog.show();
                 } else {
@@ -799,6 +843,7 @@ impl App {
                         self.hwnd,
                         &self.config,
                         self.config_path.as_deref(),
+                        self.settings_placement.point,
                     ) {
                         Ok(dialog) => self.dialog = Some(dialog),
                         Err(error) => self.settings_error(&error.to_string()),
@@ -814,13 +859,16 @@ impl App {
     fn configure_widget(&mut self) {
         if self.config.ui.mode == Mode::Auto {
             if self.overlay.is_none() {
-                self.overlay = Overlay::new();
+                self.overlay = Overlay::new(self.hwnd, self.config.ui.position);
                 // SAFETY: The sampling timer belongs to this UI thread's live tray window.
                 if self.overlay.is_some()
                     && unsafe { SetTimer(Some(self.hwnd), WIDGET_TIMER, 60, None) } == 0
                 {
                     self.overlay = None;
                 }
+            }
+            if let Some(widget) = &mut self.overlay {
+                widget.position = self.config.ui.position;
             }
             self.widget_dirty();
         } else {
@@ -847,15 +895,47 @@ impl App {
             };
             (value, band)
         });
-        if let Some(widget) = &mut self.overlay {
+        let hover_suppressed = self.dialog.is_some() || (self.showing && !self.hover.is_open());
+        let anchor = if let Some(widget) = &mut self.overlay {
             widget.tick(
                 &self.tokens.widget,
                 &self.tokens.font,
                 self.palette,
                 limits,
                 self.update.state.connection(),
-                self.showing || self.dialog.is_some(),
             );
+            widget.hover_anchor(self.hover.is_open())
+        } else {
+            None
+        };
+        if hover_suppressed {
+            self.hover = Hover::Idle;
+            return;
+        }
+
+        let was_open = self.hover.is_open();
+        let over_popup = if was_open {
+            // SAFETY: The popup belongs to this thread and both output buffers are valid.
+            unsafe {
+                let mut cursor = POINT::default();
+                let mut bounds = RECT::default();
+                GetCursorPos(&mut cursor).is_ok()
+                    && GetWindowRect(self.hwnd, &mut bounds).is_ok()
+                    && as_rect(bounds).contains_point(cursor.x, cursor.y)
+            }
+        } else {
+            false
+        };
+        self.hover = self
+            .hover
+            .advance(Instant::now(), anchor.is_some(), over_popup);
+        if was_open && !self.hover.is_open() {
+            self.hide();
+        } else if !was_open && self.hover.is_open() {
+            self.popup_anchor = anchor;
+            if self.show_popup(false).is_err() {
+                self.hover = Hover::Blocked;
+            }
         }
     }
 
@@ -981,11 +1061,19 @@ impl App {
         self.locale = config.ui.locale;
         self.config = config;
         self.palette = select_palette(&self.tokens, &self.theme, self.system_ui.as_ref());
-        self.dialog = None;
+        self.close_settings();
         self.configure_widget();
         self.update_title();
         let _ = self.update_tray(false);
         self.invalidate();
+    }
+
+    fn close_settings(&mut self) {
+        if let Some(dialog) = self.dialog.take()
+            && let Some(point) = dialog.position()
+        {
+            self.settings_placement.remember(point);
+        }
     }
 
     fn settings_error(&self, message: &str) {
