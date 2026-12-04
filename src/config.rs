@@ -114,6 +114,31 @@ pub enum ConfigIssue {
     InvalidProviderSettings,
 }
 
+#[cfg(any(windows, test))]
+pub(crate) struct StagedConfig {
+    file: NamedTempFile,
+    original: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+impl StagedConfig {
+    pub(crate) fn commit(self, path: &Path) -> io::Result<()> {
+        let Some(original) = self.original else {
+            return self
+                .file
+                .persist_noclobber(path)
+                .map(|_| ())
+                .map_err(Into::into);
+        };
+        if Config::writable_text(path)?.as_deref() != Some(&original) {
+            return Err(Config::changed_on_disk());
+        }
+        // shortcut: the last check and replacement are separate operations, use a
+        // cooperative file lock if the app gains another configuration writer.
+        self.file.persist(path).map(|_| ()).map_err(Into::into)
+    }
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigIssue> {
         let config: Self = toml::from_str(text).map_err(|_| ConfigIssue::InvalidToml)?;
@@ -153,32 +178,21 @@ impl Config {
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn stage(&self, path: &Path, previous: &Self) -> io::Result<NamedTempFile> {
+    pub(crate) fn stage(&self, path: &Path, previous: &Self) -> io::Result<StagedConfig> {
         use std::io::Write;
         self.validate()
             .map_err(|issue| io::Error::new(io::ErrorKind::InvalidInput, format!("{issue:?}")))?;
-        match fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                if !metadata.is_file() || metadata.permissions().readonly() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "configuration must be a writable regular file",
-                    ));
-                }
-                let current = Self::parse(&fs::read_to_string(path)?).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "existing configuration is invalid",
-                    )
-                })?;
-                if &current != previous {
-                    return Err(io::Error::other(
-                        "configuration changed on disk; restart the app before editing",
-                    ));
-                }
+        let original = Self::writable_text(path)?;
+        if let Some(text) = &original {
+            let current = Self::parse(text).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "existing configuration is invalid",
+                )
+            })?;
+            if &current != previous {
+                return Err(Self::changed_on_disk());
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
         }
         let directory = path
             .parent()
@@ -187,10 +201,30 @@ impl Config {
         fs::create_dir_all(directory)?;
         let encoded = toml::to_string_pretty(self)
             .map_err(|_| io::Error::other("could not serialize configuration"))?;
-        let mut staged = NamedTempFile::new_in(directory)?;
-        staged.write_all(encoded.as_bytes())?;
-        staged.as_file().sync_all()?;
-        Ok(staged)
+        let mut file = NamedTempFile::new_in(directory)?;
+        file.write_all(encoded.as_bytes())?;
+        file.as_file().sync_all()?;
+        Ok(StagedConfig { file, original })
+    }
+
+    #[cfg(any(windows, test))]
+    fn writable_text(path: &Path) -> io::Result<Option<String>> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() && !metadata.permissions().readonly() => {
+                fs::read_to_string(path).map(Some)
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "configuration must be a writable regular file",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn changed_on_disk() -> io::Error {
+        io::Error::other("configuration changed on disk; restart the app before editing")
     }
 }
 
@@ -226,19 +260,44 @@ mod tests {
         next.general.notifications = true;
         let staged = next.stage(&target, &previous).unwrap();
         assert!(!target.exists());
-        staged.persist(&target).unwrap();
+        staged.commit(&target).unwrap();
         assert_eq!(Config::load(&target), (next.clone(), None));
         assert!(previous.stage(&target, &previous).is_err());
         assert_eq!(Config::load(&target), (next.clone(), None));
         previous
             .stage(&target, &next)
             .unwrap()
-            .persist(&target)
+            .commit(&target)
             .unwrap();
         assert_eq!(Config::load(&target), (previous.clone(), None));
         fs::write(&target, "[").unwrap();
         assert!(next.stage(&target, &previous).is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "[");
+    }
+
+    #[test]
+    fn detects_disk_changes_after_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("config.toml");
+        let previous = Config::default();
+        let mut next = previous.clone();
+        next.ui.theme = Theme::Dark;
+        let staged = next.stage(&target, &previous).unwrap();
+        let original = "[ui]\ntheme = 'system'\n";
+        fs::write(&target, original).unwrap();
+        assert!(staged.commit(&target).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+
+        let staged = next.stage(&target, &previous).unwrap();
+        let edited = format!("{original}# edited while saving\n");
+        fs::write(&target, &edited).unwrap();
+        assert!(staged.commit(&target).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), edited);
+
+        let staged = next.stage(&target, &previous).unwrap();
+        fs::remove_file(&target).unwrap();
+        assert!(staged.commit(&target).is_err());
+        assert!(!target.exists());
     }
 
     #[test]

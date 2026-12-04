@@ -1441,16 +1441,13 @@ fn persist_settings(
         .stage(path, previous)
         .map_err(|error| error.to_string())?;
     if previous.general.autostart == next.general.autostart {
-        return staged
-            .persist(path)
-            .map(|_| ())
-            .map_err(|error| error.to_string());
+        return staged.commit(path).map_err(|error| error.to_string());
     }
     // SAFETY: This worker owns a single-threaded COM apartment for shell shortcut operations.
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED).map_err(|error| error.to_string())? };
     let _apartment = Apartment;
     let previous_startup = autostart::set_enabled(path, next.general.autostart)?;
-    if let Err(error) = staged.persist(path) {
+    if let Err(error) = staged.commit(path) {
         return match autostart::set_enabled(path, previous_startup) {
             Ok(_) => Err(error.to_string()),
             Err(rollback) => Err(format!(
