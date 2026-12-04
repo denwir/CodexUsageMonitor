@@ -9,6 +9,7 @@
 - Windows 11 current installed build and at least one other supported build if available; record exact builds. Test 100/125/150/200% DPI, mixed monitors, light/dark/high contrast.
 - Center and left taskbar alignment, many apps, search/task view, tray expansion, autohide, fullscreen, Explorer restart, sleep/resume, display disconnect. Detect occupied bounds, verify the overlay hides on collision, and verify pointer input still reaches the taskbar during reflow.
 - Popup clicks, Escape, keyboard, screen reader, settings, refresh, 0/100/unknown/stale. Compare screenshots against UI_SPEC. Verify tray tooltip and icon visibility guidance.
+- Open the context menu from Dual Bar and from the tray. Verify outside left/right click, repeated right click on Dual Bar, Escape, loss of activation and selection. Check arrow navigation into both submenus, selection with left click only, centered icons and labels, Widget checkmarks and position persistence, the displayed build version, and the About repository and close buttons.
 - CLI absent, unauthenticated, desktop closed/open, network loss, provider crash, account change. Compare live limits with Codex UI.
 - Exit/relaunch 50 times; repeated popup open/close and theme switches; track GDI/USER handle counts and child processes. No monotonic leak.
 ## Performance

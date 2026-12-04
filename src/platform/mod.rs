@@ -1,5 +1,6 @@
 mod autostart;
 mod live;
+mod menu;
 mod mouse_menu;
 mod popup;
 mod settings;
@@ -69,11 +70,14 @@ const WIDGET_DIRTY: u32 = WM_APP + 5;
 const USAGE_CHANGED: u32 = WM_APP + 6;
 const WIDGET_FOREGROUND: u32 = WM_APP + 7;
 const WIDGET_CONTEXT_MENU: u32 = WM_APP + 8;
+const SURFACE_ACTION: u32 = WM_APP + 9;
+const SHOW_CONTEXT_MENU: u32 = WM_APP + 10;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY; // ShellAPI.h macro
 const OPEN: usize = 1001;
 const REFRESH: usize = 1002;
 const SETTINGS: usize = 1003;
 const EXIT: usize = 1004;
+const ABOUT: usize = 1005;
 const AGE_TIMER: usize = 2;
 const SAVE_TIMER: usize = 3;
 const WIDGET_TIMER: usize = 4;
@@ -172,6 +176,8 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         if RegisterClassW(&registration) == 0 {
             return Err(Error::from_thread());
         }
+        menu::register(module)?;
+        menu::native::register(module)?;
         let window = Window(CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             CLASS,
@@ -245,6 +251,8 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             config_path,
             config,
             dialog: None,
+            surface: None,
+            mouse_menu: mouse_menu::MouseMenu::install(),
             pending: None,
             crossings: Crossings::default(),
             overlay: None,
@@ -306,8 +314,37 @@ unsafe fn message_loop(hwnd: HWND, state: &RefCell<App>) -> Result<()> {
                         state.borrow_mut().finish_save();
                         continue;
                     }
+                    SURFACE_ACTION => {
+                        state
+                            .borrow_mut()
+                            .surface_action(message.wParam.0, message.lParam);
+                        continue;
+                    }
+                    SHOW_CONTEXT_MENU => {
+                        let point = POINT {
+                            x: message.wParam.0 as i32,
+                            y: message.lParam.0 as i32,
+                        };
+                        let (point, menu) = state.borrow_mut().prepare_context_menu(point);
+                        let chosen = menu.map_or(0, |menu| menu.track());
+                        let mut app = state.borrow_mut();
+                        if chosen == ABOUT {
+                            app.open_about(point);
+                        } else {
+                            app.command(chosen);
+                        }
+                        continue;
+                    }
                     _ => {}
                 }
+            }
+            if state
+                .borrow()
+                .surface
+                .as_ref()
+                .is_some_and(|surface| surface.filter_message(&message))
+            {
+                continue;
             }
             let settings = state.borrow().dialog.as_ref().map(settings::Dialog::hwnd);
             let settings_focused =
@@ -394,6 +431,8 @@ struct App {
     config_path: Option<PathBuf>,
     config: Config,
     dialog: Option<settings::Dialog>,
+    surface: Option<menu::Surface>,
+    mouse_menu: Option<mouse_menu::MouseMenu>,
     settings_placement: settings::Placement,
     pending: Option<thread::JoinHandle<std::result::Result<Config, String>>>,
     crossings: Crossings,
@@ -414,13 +453,14 @@ impl App {
                     let code = (lparam.0 as u32) & 0xFFFF;
                     match code {
                         NIN_SELECT | NIN_KEYSELECT => {
+                            self.close_surface();
                             if self.showing {
                                 self.hide();
                             } else {
                                 let _ = self.show();
                             }
                         }
-                        WM_CONTEXTMENU => self.context_menu(POINT {
+                        WM_CONTEXTMENU => self.request_context_menu(POINT {
                             x: wparam.0 as i16 as i32,
                             y: (wparam.0 >> 16) as i16 as i32,
                         }),
@@ -428,6 +468,7 @@ impl App {
                     }
                 }
                 OPEN_POPUP => {
+                    self.close_surface();
                     let _ = self.show();
                 }
                 WM_ACTIVATE if wparam.0 & 0xFFFF == WA_INACTIVE as usize => self.hide(),
@@ -456,12 +497,8 @@ impl App {
                         x: wparam.0 as i32,
                         y: lparam.0 as i32,
                     };
-                    if self
-                        .overlay
-                        .as_ref()
-                        .is_some_and(|widget| widget.has_menu_target(point))
-                    {
-                        self.context_menu(point);
+                    if mouse_menu::MouseMenu::has_target_at(self.hwnd, point) {
+                        self.request_context_menu(point);
                     }
                 }
                 WM_TIMECHANGE => {
@@ -471,6 +508,13 @@ impl App {
                 }
                 WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_DISPLAYCHANGE
                 | WM_DPICHANGED => {
+                    if self
+                        .surface
+                        .as_ref()
+                        .is_some_and(|surface| !surface.is_about())
+                    {
+                        self.close_surface();
+                    }
                     if message == WM_DISPLAYCHANGE {
                         self.popup_anchor = None;
                     }
@@ -784,12 +828,35 @@ impl App {
         Ok(())
     }
 
-    fn context_menu(&mut self, mut point: POINT) {
-        self.hide();
-        if let Some(widget) = &self.overlay {
-            widget.clear_menu_target();
+    fn request_context_menu(&self, point: POINT) {
+        if !mouse_menu::MouseMenu::native_active() {
+            // SAFETY: Coordinates are copied into scalar parameters for the owning message loop.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(self.hwnd),
+                    SHOW_CONTEXT_MENU,
+                    WPARAM(point.x as isize as usize),
+                    LPARAM(point.y as isize),
+                );
+            }
         }
-        // SAFETY: The menu is private to this window and lives throughout TrackPopupMenu.
+    }
+
+    fn prepare_context_menu(
+        &mut self,
+        mut point: POINT,
+    ) -> (POINT, Option<menu::native::NativeMenu>) {
+        self.hide();
+        if self
+            .surface
+            .as_ref()
+            .is_some_and(|surface| !surface.is_about())
+        {
+            self.close_surface();
+            return (point, None);
+        }
+        self.close_surface();
+        // SAFETY: Tray anchor and cursor coordinates are copied before the window opens.
         unsafe {
             if point.x == -1 && point.y == -1 {
                 if let Some(rect) = self.tray.anchor() {
@@ -801,31 +868,81 @@ impl App {
                     let _ = GetCursorPos(&mut point);
                 }
             }
-            let Ok(menu) = CreatePopupMenu() else { return };
-            let menu = Menu(menu);
-            for (id, ru, en) in [
-                (OPEN, "Открыть", "Open"),
-                (REFRESH, "Обновить", "Refresh"),
-                (SETTINGS, "Настройки", "Settings"),
-                (EXIT, "Выход", "Exit"),
-            ] {
-                let title = wide(local(&self.locale, ru, en));
-                let _ = AppendMenuW(menu.0, MF_STRING, id, PCWSTR(title.as_ptr()));
-            }
-            let _ = SetForegroundWindow(self.hwnd);
-            let chosen = TrackPopupMenu(
-                menu.0,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                point.x,
-                point.y,
-                None,
-                self.hwnd,
-                None,
-            )
-            .0 as usize;
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            self.command(chosen);
         }
+        let menu_theme = match self.overlay.as_ref().and_then(Overlay::taskbar_is_dark) {
+            Some(true) => Theme::Dark,
+            Some(false) => Theme::Light,
+            None => Theme::System,
+        };
+        let palette = select_palette(&self.tokens, &menu_theme, self.system_ui.as_ref());
+        let menu = menu::native::NativeMenu::new(menu::native::Context {
+            owner: self.hwnd,
+            point,
+            tokens: &self.tokens,
+            palette,
+            ui: &self.config.ui,
+            can_save: self.pending.is_none() && self.dialog.is_none() && self.config_path.is_some(),
+            saving: self.pending.is_some(),
+        });
+        if menu.is_err()
+            && self.mouse_menu.is_some()
+            && let Ok(surface) = menu::Surface::open(
+                self.hwnd,
+                point,
+                &self.locale,
+                &self.tokens,
+                self.palette,
+                false,
+            )
+        {
+            mouse_menu::MouseMenu::set_popup(Some(surface.hwnd()));
+            self.surface = Some(surface);
+        }
+        (point, menu.ok())
+    }
+
+    fn close_surface(&mut self) {
+        mouse_menu::MouseMenu::set_popup(None);
+        self.surface = None;
+    }
+
+    fn surface_action(&mut self, command: usize, source: LPARAM) {
+        let Some(surface) = &self.surface else { return };
+        if surface.hwnd().0 as isize != source.0 {
+            return;
+        }
+        if command == menu::REPOSITORY {
+            self.command(command);
+            return;
+        }
+        let mut bounds = RECT::default();
+        if command == ABOUT {
+            // SAFETY: The owned menu is still live while its bounds are copied.
+            unsafe {
+                let _ = GetWindowRect(surface.hwnd(), &mut bounds);
+            }
+        }
+        self.close_surface();
+        if command == ABOUT {
+            self.open_about(POINT {
+                x: bounds.left,
+                y: bounds.top,
+            });
+        } else {
+            self.command(command);
+        }
+    }
+
+    fn open_about(&mut self, point: POINT) {
+        self.surface = menu::Surface::open(
+            self.hwnd,
+            point,
+            &self.locale,
+            &self.tokens,
+            self.palette,
+            true,
+        )
+        .ok();
     }
 
     fn command(&mut self, command: usize) {
@@ -834,7 +951,30 @@ impl App {
                 let _ = self.show();
             }
             REFRESH => self.live.request_refresh(),
+            menu::REPOSITORY => {
+                let _ = thread::Builder::new()
+                    .name("open-repository".into())
+                    .spawn(|| {
+                        // SAFETY: Opens a fixed URL after a user command, in the worker's COM apartment.
+                        unsafe {
+                            if RoInitialize(RO_INIT_SINGLETHREADED).is_ok() {
+                                let _apartment = Apartment;
+                                windows::Win32::UI::Shell::ShellExecuteW(
+                                    None,
+                                    w!("open"),
+                                    w!("https://github.com/denwir/CodexUsageMonitor"),
+                                    None,
+                                    None,
+                                    SW_SHOWNORMAL,
+                                );
+                            }
+                        }
+                    });
+            }
             SETTINGS => {
+                if self.pending.is_some() && self.dialog.is_none() {
+                    return;
+                }
                 self.hide();
                 if let Some(dialog) = &self.dialog {
                     dialog.show();
@@ -852,6 +992,16 @@ impl App {
             }
             // SAFETY: This requests shutdown of the current thread's message pump.
             EXIT => unsafe { PostQuitMessage(0) },
+            _ if command >= menu::native::TOGGLE_WIDGET
+                && self.pending.is_none()
+                && self.dialog.is_none()
+                && self.config_path.is_some() =>
+            {
+                let mut next = self.config.clone();
+                if menu::native::widget_selection(&mut next.ui, command) {
+                    self.queue_save(next);
+                }
+            }
             _ => {}
         }
     }
@@ -895,7 +1045,10 @@ impl App {
             };
             (value, band)
         });
-        let hover_suppressed = self.dialog.is_some() || (self.showing && !self.hover.is_open());
+        let hover_suppressed = mouse_menu::MouseMenu::native_active()
+            || self.surface.is_some()
+            || self.dialog.is_some()
+            || (self.showing && !self.hover.is_open());
         let anchor = if let Some(widget) = &mut self.overlay {
             widget.tick(
                 &self.tokens.widget,
@@ -944,14 +1097,14 @@ impl App {
             return;
         }
         let Some(dialog) = &self.dialog else { return };
-        let Some(path) = self.config_path.clone() else {
+        if self.config_path.is_none() {
             self.settings_error(local(
                 &self.locale,
                 "Не указан путь конфигурации.",
                 "No configuration path is available.",
             ));
             return;
-        };
+        }
         let next = match dialog.read(&self.config) {
             Ok(next) => next,
             Err(reason) => {
@@ -959,6 +1112,10 @@ impl App {
                 return;
             }
         };
+        self.queue_save(next);
+    }
+
+    fn queue_save(&mut self, next: Config) {
         // SAFETY: The dialog and timer belong to the UI thread. The worker owns its data
         // and performs file and shortcut operations without touching any native controls.
         unsafe {
@@ -968,9 +1125,11 @@ impl App {
             }
         }
         let previous = self.config.clone();
+        let path = self.config_path.clone();
         let save = thread::Builder::new()
             .name("save-settings".into())
             .spawn(move || {
+                let path = path.ok_or_else(|| "No configuration path is available".to_owned())?;
                 persist_settings(&path, &previous, &next)?;
                 Ok(next)
             });
@@ -978,8 +1137,10 @@ impl App {
             Ok(save) => {
                 self.pending = Some(save);
                 // SAFETY: The settings window is owned by this thread and lives through EnableWindow.
-                unsafe {
-                    let _ = EnableWindow(dialog.hwnd(), false);
+                if let Some(dialog) = &self.dialog {
+                    unsafe {
+                        let _ = EnableWindow(dialog.hwnd(), false);
+                    }
                 }
             }
             Err(error) => {

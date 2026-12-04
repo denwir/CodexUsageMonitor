@@ -1,5 +1,49 @@
 # Статус разработки
 
+## M6 — Шрифт процентов Dual Bar, 4 декабря 2026
+
+Проценты используют Segoe UI Variable Text при 13 DIP и весе 400, как в BatteryHub v2.5 по умолчанию. Метки 5H/7D используют ту же гарнитуру при 10 DIP и весе 500. ClearType рисуется в целевом разрешении и преобразуется в маску для прозрачного окна. Изменены `src/platform/widget.rs`, `src/ui/mod.rs`, `design/tokens.json` и UI_SPEC. [Решение D26](DECISIONS.md#d26--шрифт-процентов-dual-bar)
+
+Прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`, `cargo test --locked --offline --workspace` (43 теста), отдельные пять Windows-проб через `cargo test --locked --offline installed_ -- --ignored --test-threads=1 --nocapture` и `cargo build --locked --offline --release` для MSVC x64. Проверены маска прозрачности, четыре текстовых поля в обеих темах и размещение `100%` и `<1%` при 96/120/144/192 DPI. Визуальная сверка двух приложений рядом на панели задач остаётся открытой.
+
+## M6 — Шрифты нативного контекстного меню, 4 декабря 2026
+
+Меню Dual Bar и трея использует параметры BatteryHub v2.5. Подписи выводятся Segoe UI Variable Text 12 DIP, весом 400 и с ClearType. Иконки и стрелки используют Segoe Fluent Icons при 14 и 8 DIP. При подстановке GDI применяется явный резерв Segoe UI или Segoe MDL2 Assets. Изменены `src/platform/menu.rs`, `src/platform/menu/native.rs`, `src/ui/mod.rs`, токены и UI_SPEC. [Решение D25](DECISIONS.md#d25--гарнитуры-контекстного-меню)
+
+Прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`, `cargo test --locked --offline --workspace` (40 тестов) и пять отдельных Windows-проб через `cargo test --locked --offline installed_ -- --ignored --test-threads=1 --nocapture`. Проба нативного меню при 96 DPI подтвердила фактические гарнитуры, высоту и режим сглаживания в GDI. Визуальная проверка на мониторах с другими DPI остаётся открытой.
+
+Стандартная release-сборка получила отказ в доступе при замене существующего EXE. Успешно выполнена `cargo build --locked --offline --release --target-dir target/context-menu` для MSVC x64.
+
+## M6 — Контекстное меню по образцу BatteryHub v2.5, 4 декабря 2026
+
+Основное контекстное меню Dual Bar и трея переведено на системные подменю Win32. Строки высотой 24 DIP, одноцветные Fluent-иконки, ширина по тексту и скруглённое выделение повторяют характер оформления BatteryHub. Добавлены «Виджет» с показом и положением Dual Bar и «Справка» с информацией о сборке и репозиторием. Параметры виджета используют существующую фоновую запись конфигурации. [Решение D24](DECISIONS.md#d24--компактное-контекстное-меню-с-системными-подменю)
+
+Изменены `src/platform/menu/native.rs`, `src/platform/{menu,mod,mouse_menu,widget}.rs`, `src/ui/mod.rs`, дизайн-токены и спецификации. В `Cargo.toml` включена поддержка DWM в установленном пакете `windows`. Lockfile сохранил зафиксированные версии.
+
+Обе темы визуально проверены на тестовом меню при 96 DPI, снимок сохранён в `target/native-menu-preview.png`. Прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`, `cargo test --locked --offline --workspace` (39 тестов), отдельные пять Windows-проб через `cargo test --locked --offline installed_ -- --ignored --test-threads=1 --nocapture` и `cargo build --locked --offline --release` для MSVC x64. Проба нативного меню проверила штатные подменю, выбранный флажок, размер строки и закрытие через обработчик внешнего щелчка. Ручная проверка физическим ПКМ и смешанного DPI остаётся открытой.
+
+## M6 — Оформление контекстного меню, 4 декабря 2026
+
+Меню использует поверхность карточки, системную тень, 40 DIP строки и Fluent-иконки в скруглённых подложках. Акцент принадлежит пункту «Открыть». Один разделитель отделяет «О программе» и «Выход». Размеры заданы в `design/tokens.json`. Изменены `src/platform/{menu,mod}.rs`, `src/ui/mod.rs`, токены и UI_SPEC. [Решение D23](DECISIONS.md#d23--оформление-меню-в-стиле-fluent)
+
+Сняты и визуально проверены обе темы при 96 DPI, включая наведение в светлой теме. Снимок находится в `target/menu-preview.png`. Прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`, `cargo test --locked --offline --workspace` (38 тестов), `cargo test --locked --offline installed_ -- --ignored --test-threads=1 --nocapture` (четыре Windows-пробы) и `cargo build --locked --offline --release`. Визуальная проверка смешанного DPI и высокой контрастности остаётся в матрице приёмки.
+
+## M6 — Стабильный ПКМ на Dual Bar, 4 декабря 2026
+
+Перепроверка раскладки оставляла видимый Dual Bar без цели для ПКМ. Цель теперь живёт столько же, сколько отрисованный кадр. Хук и обработчик команды сверяют текущие окна, координаты и размеры перед открытием меню. При скрытии или удалении виджета цель удаляется. Изменены `src/platform/{mod,mouse_menu,widget}.rs`. [Решение D22](DECISIONS.md#d22--область-пкм-следует-за-видимым-кадром-dual-bar)
+
+Прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`, `cargo test --locked --offline --workspace` (38 тестов), `cargo build --locked --offline --release` и `git diff --check`. Отдельный запуск `cargo test --locked --offline installed_ -- --ignored --test-threads=1 --nocapture` прошёл четыре Windows-пробы. Новая проба нарисовала тестовый Dual Bar в подтверждённом зазоре при 96 DPI и прогнала обработчик ПКМ во время перепроверки между нажатием и отпусканием и при истёкшем снимке UI Automation. При несовпадении границ панели проверка оставила щелчок Windows. Computer Use не предоставил окно Dual Bar для физического ПКМ. Тестовый экземпляр остановлен. Для ручной приёмки остаются повторные физические щелчки при перестроении панели.
+
+## M6 — Контекстное меню и «О программе», 4 декабря 2026
+
+Dual Bar и трей открывают единое меню. Размеры и палитра согласованы с `design/tokens.json`, у пяти команд есть иконки и общая вертикальная ось. Добавлено окно «О программе» с версией из Cargo, описанием и кнопкой репозитория. Обработка внешнего нажатия работает независимо от получения фокуса. [Решение D21](DECISIONS.md#d21--оформление-и-закрытие-контекстного-меню)
+
+Изменены `src/platform/{menu,mod,mouse_menu,widget}.rs`, `src/ui/mod.rs`, `design/tokens.json`, README, SPEC, UI_SPEC, TEST_PLAN и журнал решений. Для ширины меню выбрано 196 DIP. Пиктограммы используют контуры системного шрифта.
+
+Прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` и `cargo test --locked --offline --workspace` (38 тестов). Отдельный `cargo test --locked --offline installed_ -- --ignored --test-threads=1 --nocapture` прошёл все три Windows-пробы на текущем рабочем столе. Проба меню проверила сигналы ЛКМ и ПКМ снаружи, деактивацию, Escape, «О программе» и маршрутизацию обеих кнопок окна. Проба хука подтвердила его установку. Проба панели задач подтвердила четыре положения при 96 DPI.
+
+Обычный `cargo build --release` получил отказ при замене существующего EXE. Команда `cargo build --locked --offline --release --target-dir target/context-menu` успешно собрала монитор для MSVC x64. Для ручной приёмки остаются физический ПКМ на Dual Bar, визуальная проверка тем и смешанного DPI, открытие ссылки в браузере.
+
 ## Исправление шрифта Dual Bar, 4 декабря 2026
 
 По сообщению пользователя вернули двукратную растеризацию текста с усреднением покрытия пикселей в `src/platform/widget.rs`. На синтетических кадрах 73% и 56% при 96 DPI совпали координаты всех сплошных пикселей меток и процентов с кадром до регрессии. Полосы сохранили ширину и высоту. Другие масштабы и визуальная сверка с BatteryHub в этой правке не проверялись. [Решение D20](DECISIONS.md#d20--отображение-dual-bar-и-положение-настроек)
