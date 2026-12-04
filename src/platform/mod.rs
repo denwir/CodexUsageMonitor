@@ -1051,8 +1051,7 @@ impl App {
             || (self.showing && !self.hover.is_open());
         let anchor = if let Some(widget) = &mut self.overlay {
             widget.tick(
-                &self.tokens.widget,
-                &self.tokens.font,
+                &self.tokens,
                 self.palette,
                 limits,
                 self.update.state.connection(),
