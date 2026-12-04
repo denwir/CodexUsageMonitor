@@ -19,7 +19,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Setup Rust
@@ -38,7 +38,7 @@ jobs:
         run: cargo build --locked --release
       - name: Mock smoke test
         run: .\target\release\codex-usage-monitor.exe config.example.toml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: CodexUsageMonitor-windows-x64
           path: target/release/codex-usage-monitor.exe
