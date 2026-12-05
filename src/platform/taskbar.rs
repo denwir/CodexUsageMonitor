@@ -14,7 +14,7 @@ use windows::{
         },
         UI::{Accessibility::*, HiDpi::GetDpiForWindow, Shell::*, WindowsAndMessaging::*},
     },
-    core::w,
+    core::{BSTR, w},
 };
 
 use super::{Apartment, CLASS, WIDGET_DIRTY, WIDGET_FOREGROUND, as_rect};
@@ -152,12 +152,7 @@ fn scan(automation: &IUIAutomation) -> Option<Geometry> {
             }
             let class = node.CachedClassName().ok()?;
             let role = node.CachedControlType().ok()?;
-            if bounds == bar
-                && role == UIA_PaneControlTypeId
-                && (class == "Taskbar.TaskbarFrameAutomationPeer"
-                    || class == "Windows.UI.Input.InputSite.WindowClass"
-                    || class == "Windows.UI.Composition.DesktopWindowContentBridge")
-            {
+            if is_taskbar_container(bar, bounds, &class, role) {
                 continue;
             }
             if class == "Taskbar.TaskListButtonAutomationPeer" && role == UIA_ButtonControlTypeId {
@@ -192,6 +187,16 @@ fn scan(automation: &IUIAutomation) -> Option<Geometry> {
     }
 }
 
+fn is_taskbar_container(bar: Rect, bounds: Rect, class: &BSTR, role: UIA_CONTROLTYPE_ID) -> bool {
+    // Explorer's tooltip host reports the full taskbar bounds. Its descendants are checked separately.
+    bounds == bar
+        && role == UIA_PaneControlTypeId
+        && (*class == "Taskbar.TaskbarFrameAutomationPeer"
+            || *class == "Windows.UI.Input.InputSite.WindowClass"
+            || *class == "Windows.UI.Composition.DesktopWindowContentBridge"
+            || *class == "Xaml_WindowedPopupClass")
+}
+
 fn shell_allows_overlay() -> bool {
     // SAFETY: This reads the shell's current notification state without changing it.
     let state = unsafe { SHQueryUserNotificationState() }.ok();
@@ -199,23 +204,21 @@ fn shell_allows_overlay() -> bool {
         && foreground_is_fullscreen() == Some(false)
 }
 
-pub(super) fn taskbar_still_in_place(bar: Rect) -> bool {
+pub(super) fn taskbar_focus_if_in_place(bar: Rect) -> Option<bool> {
     // SAFETY: These queries inspect the live shell window and never change its state.
     unsafe {
-        let Ok(taskbar) = FindWindowW(TASKBAR_CLASS, None) else {
-            return false;
-        };
+        let taskbar = FindWindowW(TASKBAR_CLASS, None).ok()?;
         let mut actual = RECT::default();
         let mut appbar = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             ..Default::default()
         };
-        GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == taskbar
-            && IsWindowVisible(taskbar).as_bool()
+        (IsWindowVisible(taskbar).as_bool()
             && GetWindowRect(taskbar, &mut actual).is_ok()
             && as_rect(actual) == bar
             && SHAppBarMessage(ABM_GETSTATE, &mut appbar) & ABS_AUTOHIDE as usize == 0
-            && shell_allows_overlay()
+            && shell_allows_overlay())
+        .then(|| GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == taskbar)
     }
 }
 
@@ -330,6 +333,41 @@ mod tests {
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
+
+    #[test]
+    fn skips_only_the_full_bar_tooltip_container() {
+        let bar = Rect {
+            left: 0,
+            top: 1392,
+            right: 3440,
+            bottom: 1440,
+        };
+        let popup = BSTR::from("Xaml_WindowedPopupClass");
+        assert!(is_taskbar_container(
+            bar,
+            bar,
+            &popup,
+            UIA_PaneControlTypeId
+        ));
+        assert!(!is_taskbar_container(
+            bar,
+            Rect { right: 2000, ..bar },
+            &popup,
+            UIA_PaneControlTypeId,
+        ));
+        assert!(!is_taskbar_container(
+            bar,
+            bar,
+            &popup,
+            UIA_ToolTipControlTypeId
+        ));
+        assert!(!is_taskbar_container(
+            bar,
+            bar,
+            &BSTR::from("UnknownPane"),
+            UIA_PaneControlTypeId,
+        ));
+    }
 
     #[test]
     #[ignore = "requires a visible Windows 11 taskbar and non-fullscreen foreground"]
