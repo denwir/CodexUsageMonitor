@@ -31,7 +31,7 @@ use super::{
     Window, colorref,
     mouse_menu::{MouseMenu, Target},
     taskbar::{
-        Geometry, Hook, Scanner, TASKBAR_CLASS, foreground_is_fullscreen, taskbar_still_in_place,
+        Geometry, Hook, Scanner, TASKBAR_CLASS, foreground_is_fullscreen, taskbar_focus_if_in_place,
     },
     value_text, wide,
 };
@@ -41,6 +41,10 @@ const LAYOUT_GRACE: Duration = Duration::from_millis(250);
 const INTERVAL: Duration = Duration::from_millis(600);
 const MAX_AGE: Duration = Duration::from_millis(1200);
 const SAMPLES: i32 = 2;
+
+fn layout_grace_active(deadline: &mut Option<Instant>, now: Instant) -> bool {
+    now < *deadline.get_or_insert(now + LAYOUT_GRACE)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Hover {
@@ -235,23 +239,22 @@ impl Overlay {
             let Ok(taskbar) = FindWindowW(TASKBAR_CLASS, None) else {
                 return;
             };
-            if !IsWindowVisible(taskbar).as_bool()
+            let preceding = GetWindow(taskbar, GW_HWNDPREV).unwrap_or(HWND_TOPMOST);
+            if preceding == self.window.0
+                || !IsWindowVisible(taskbar).as_bool()
                 || GetWindowLongPtrW(taskbar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0
             {
                 return;
             }
-            let preceding = GetWindow(taskbar, GW_HWNDPREV).unwrap_or(HWND_TOPMOST);
-            if preceding != self.window.0 {
-                let _ = SetWindowPos(
-                    self.window.0,
-                    Some(preceding),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                );
-            }
+            let _ = SetWindowPos(
+                self.window.0,
+                Some(preceding),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
         }
     }
 
@@ -318,20 +321,14 @@ impl Overlay {
         connection: Connection,
     ) {
         let now = Instant::now();
-        let rechecked = match self.scanner.result() {
+        match self.scanner.result() {
             Ok((started, geometry)) => {
                 self.pending = false;
-                if started >= self.changed
-                    && (geometry.is_some() || !self.can_keep_taskbar_position())
-                {
+                if started < self.changed {
+                    self.next_scan = self.next_scan.min(now + DEBOUNCE);
+                } else if geometry.is_some() || !self.keep_layout_after_empty_scan(now) {
                     self.geometry = geometry.map(|geometry| (started, geometry));
                     self.layout_deadline = None;
-                    true
-                } else {
-                    if started < self.changed {
-                        self.next_scan = self.next_scan.min(now + DEBOUNCE);
-                    }
-                    false
                 }
             }
             Err(TryRecvError::Disconnected) => {
@@ -339,8 +336,8 @@ impl Overlay {
                 self.hide();
                 return;
             }
-            Err(TryRecvError::Empty) => false,
-        };
+            Err(TryRecvError::Empty) => {}
+        }
         if !self.pending && now >= self.next_scan {
             self.pending = self.scanner.request();
             self.next_scan = now + INTERVAL;
@@ -349,7 +346,7 @@ impl Overlay {
             now.duration_since(*started) >= MAX_AGE
                 || self.layout_deadline.is_some_and(|deadline| now >= deadline)
         });
-        let keep_drawing = geometry_expired && self.can_keep_taskbar_position();
+        let keep_drawing = geometry_expired && self.taskbar_focus_if_in_place() == Some(true);
         let candidate = self.geometry.as_ref().and_then(|(_, g)| {
             if geometry_expired && !keep_drawing {
                 return None;
@@ -374,9 +371,7 @@ impl Overlay {
         });
         // Palette changes invalidate the surface. Reuse the resolved palette while the frame is unchanged.
         if self.drawing.map(|old| Drawing { palette, ..old }) == candidate {
-            if rechecked || keep_drawing {
-                self.restore_above_taskbar();
-            }
+            self.restore_above_taskbar();
             self.update_menu_target();
             return;
         }
@@ -412,13 +407,21 @@ impl Overlay {
         self.update_menu_target();
     }
 
-    fn can_keep_taskbar_position(&self) -> bool {
-        // Explorer can withhold UI Automation geometry throughout its context menu.
-        self.drawing.is_some()
-            && self
-                .geometry
-                .as_ref()
-                .is_some_and(|(_, geometry)| taskbar_still_in_place(geometry.bar))
+    fn keep_layout_after_empty_scan(&mut self, now: Instant) -> bool {
+        match self.taskbar_focus_if_in_place() {
+            // Explorer can withhold UI Automation geometry throughout its context menu.
+            Some(true) => true,
+            Some(false) if layout_grace_active(&mut self.layout_deadline, now) => {
+                self.next_scan = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn taskbar_focus_if_in_place(&self) -> Option<bool> {
+        self.drawing?;
+        taskbar_focus_if_in_place(self.geometry.as_ref()?.1.bar)
     }
 }
 
@@ -917,6 +920,16 @@ fn widget_font(dc: &Memory, font: &Font, (size, weight): (f32, u16), dpi: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_layout_retries_do_not_extend_the_grace_period() {
+        let now = Instant::now();
+        let mut deadline = None;
+        assert!(layout_grace_active(&mut deadline, now));
+        assert!(layout_grace_active(&mut deadline, now + DEBOUNCE));
+        assert!(!layout_grace_active(&mut deadline, now + LAYOUT_GRACE));
+        assert_eq!(deadline, Some(now + LAYOUT_GRACE));
+    }
 
     #[test]
     fn widget_palette_preserves_contrast_on_the_sampled_taskbar() {
