@@ -42,7 +42,7 @@ try {
     $index | Set-Content -LiteralPath (Join-Path $stage 'LICENSES/INDEX.txt') -Encoding utf8
     $source = "https://github.com/denwir/CodexUsageMonitor/tree/$Tag"
     $signature = (Get-AuthenticodeSignature -LiteralPath $exe).Status
-    @("Source: $source", "Authenticode: $signature") | Set-Content -LiteralPath (Join-Path $stage 'BUILD-INFO.txt') -Encoding ascii
+    @("Source: $source", "Version: $($package.version)", "Git commit: $(git rev-parse HEAD)", "Rust compiler: $(rustc --version)", "Build workflow: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID", "Target: x86_64-pc-windows-msvc", "Authenticode: $signature") | Set-Content -LiteralPath (Join-Path $stage 'BUILD-INFO.txt') -Encoding ascii
     $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     "$exeHash  codex-usage-monitor.exe" | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS') -Encoding ascii
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive
