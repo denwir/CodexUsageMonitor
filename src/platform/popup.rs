@@ -497,7 +497,7 @@ fn color(Rgb(r, g, b): Rgb) -> D2D1_COLOR_F {
 }
 
 fn point(x: f32, y: f32) -> Vector2 {
-    Vector2 { X: x, Y: y }
+    Vector2 { x, y }
 }
 
 fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
