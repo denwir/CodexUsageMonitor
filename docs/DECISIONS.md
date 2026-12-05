@@ -1,5 +1,11 @@
 # Решения
 
+## Совместимость Windows SDK — 5 декабря 2026
+
+### D34 — Совместное обновление `windows` и `windows-numerics`
+
+Direct2D принимает `Vector2` из транзитивной зависимости `windows-numerics`. Панель создаёт тот же тип через прямую зависимость. Обновляем обе зависимости вместе и проверяем по `Cargo.lock`, что они используют одну версию `windows-numerics`. В `0.101.0` инициализация `Vector2` использует поля `x` и `y`. [Журнал PR #5](https://github.com/denwir/CodexUsageMonitor/actions/runs/47386841387/job/145229311018) · [Журнал PR #6](https://github.com/denwir/CodexUsageMonitor/actions/runs/47318660012/job/144992154180)
+
 ## Совместимость App Server — 4 декабря 2026
 
 ### D31 — `account/updated` при готовности маршрутизации

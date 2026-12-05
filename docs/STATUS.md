@@ -1,5 +1,11 @@
 # Статус разработки
 
+## Совместимость с windows-rs 0.101.0 — 5 декабря 2026
+
+PR Dependabot #5 и #6 по отдельности оставляли две версии `windows-numerics`, из-за чего Direct2D и код панели использовали разные типы `Vector2`. Обновлены обе прямые зависимости в `Cargo.toml`, Cargo пересчитал `Cargo.lock`, а `src/platform/popup.rs` использует поля `x` и `y` новой версии. `cargo tree --locked --offline --target x86_64-pc-windows-msvc -i windows-numerics` подтвердил один `windows-numerics 0.101.0` для обоих путей. [Решение D34](DECISIONS.md#d34--совместное-обновление-windows-и-windows-numerics)
+
+На stable Rust 1.100.1, Windows x64 MSVC прошли `cargo fmt --all -- --check`, `cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --offline --workspace --all-features` и `cargo build --locked --offline --release`. Прошёл 51 тест, включая восемь проверок Windows с синтетическим App Server. Release EXE с `config.example.toml` вывел демоданные 5H 72% и 7D 38%. Шесть интерактивных проб Windows пропущены. Ручная проверка отрисовки, живой CLI и удалённые проверки GitHub Actions для совместного обновления остаются открытыми.
+
 ## Совместимость с Codex CLI 0.174.0 — 4 декабря 2026
 
 При проверке сборки на установленном npm CLI обнаружена вторая причина отсутствия лимитов. npm 0.174.0 разместил `codex.exe` в `vendor/x86_64-pc-windows-msvc/bin/`. Предыдущая сборка проверяла только старый подкаталог `codex/` и находила встроенный CLI Codex Desktop, если тот был в PATH. С PATH, ограниченным npm и системными каталогами, предыдущая сборка воспроизвела ошибку поиска EXE. В `src/provider/app_server.rs` добавлены поиск новой раскладки и тест обеих раскладок. [Решение D32](DECISIONS.md#d32--поиск-cli-в-npm-пакете)

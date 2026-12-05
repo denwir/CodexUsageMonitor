@@ -13,8 +13,8 @@ toml = { version = "1", default-features = false, features = ["display", "parse"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-numerics = "0.3"
-windows = { version = "0.62", features = [
+windows-numerics = "0.101"
+windows = { version = "0.101", features = [
     "UI_ViewManagement",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
