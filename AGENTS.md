@@ -7,6 +7,7 @@
 - No token extraction, private HTTP endpoints, credential logging, telemetry, injection into Explorer, undocumented memory access, elevation or modification of system taskbar settings. No copying GPL reference code without explicit license decision.
 - Do not overwrite unrelated files, commit secrets, push, publish, install global dependencies or change registry without approval. Autostart is opt-in.
 - Run cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace; cargo build --release. Report platform-dependent tests separately.
+- Run local tests and GUI verification builds with the default Cargo profile (`cargo test`, `cargo build`, `cargo run`) so they share `target/debug`. Do not override `--target-dir`, `CARGO_TARGET_DIR`, or `CARGO_BUILD_TARGET_DIR` for local verification. Use `target/release` for release builds.
 - Use mock provider and deterministic clock for tests. Keep tray fallback available. No continuous render loop. Implement only current milestone; stop at failed gates.
 - Optional parallel agents: protocol research, Win32 feasibility, UI review, tests. Assign disjoint files; lead integrates and reviews. Do not assume subagent feature exists; sequential fallback.
 
