@@ -17,3 +17,7 @@
 - CI uses mock data and fixtures only; never use real Codex credentials, tokens or live account requests. GUI/taskbar and authenticated CLI tests remain manual on Windows 11.
 - Do not merge PRs, publish releases or create release tags without explicit approval. Match release tags to Cargo.toml version and keep Cargo.lock synchronized.
 - Review dependency and workflow updates; prefer immutable full commit SHA pins for third-party actions. Report any checks not executed.
+
+- Keep Cargo.toml and Cargo.lock versions synchronized; validate release tags with scripts/check-release-version.py before creating tags. Never move a published tag or replace published assets silently.
+- Pin workflow actions to verified full commit SHAs and retain version comments. Keep the Rust toolchain pinned; review upgrades through PRs.
+- Treat all security warnings as review items. Never expose real account data in logs, screenshots, artifacts or issues.

@@ -1,4 +1,4 @@
-# Codex Usage Monitor — Development Kit v1.0
+# Codex Usage Monitor
 
 [![CI](https://github.com/denwir/CodexUsageMonitor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/denwir/CodexUsageMonitor/actions/workflows/ci.yml) [![Security](https://github.com/denwir/CodexUsageMonitor/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/denwir/CodexUsageMonitor/actions/workflows/security.yml)
 
@@ -52,3 +52,7 @@ CI проверяет форматирование, Clippy, тесты и releas
 ## Лицензия
 
 Codex Usage Monitor распространяется по [GNU General Public License версии 3](LICENSE). Пакет Windows содержит тексты лицензий сторонних компонентов и контрольные суммы. Исходный код каждой версии доступен через тег релиза, а статус подписи EXE указан в `BUILD-INFO.txt` внутри архива.
+
+## Release integrity
+
+Download from [GitHub Releases](https://github.com/denwir/CodexUsageMonitor/releases). Verify SHA256 before execution. See [SECURITY.md](SECURITY.md) for reporting and [CHANGELOG.md](CHANGELOG.md) for release history. Release tags must match both Cargo.toml and Cargo.lock.
