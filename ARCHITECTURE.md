@@ -13,6 +13,8 @@ tests/
 Dependencies to validate: windows, serde, serde_json, tokio (process/io/time/sync), toml, tracing, tracing-subscriber, thiserror, chrono or time. Minimize features. No WebView. Use Cargo.lock. Target x86_64-pc-windows-msvc.
 ## Data flow
 Provider worker -> validated UsageSnapshot -> state reducer -> bounded/coalescing latest-value queue -> WM_APP notification -> UI thread -> invalidation only if changed. UI commands go back via channel. Never send raw pointers across messages. Clock abstraction for deterministic tests.
+
+Smart Monitor also sends validated observations to a bounded history worker before provider updates are coalesced for the UI. The worker owns SQLite, applies retention and calculates immutable analytics snapshots tagged with the originating monotonic observation. The UI accepts analytics only for the current fresh reading. The same worker reserves notification events transactionally before delivery to the tray. Storage errors leave provider monitoring available. The UI performs no SQLite operations.
 ## Domain
 UsageSnapshot contains optional short/long LimitWindow { duration_seconds, remaining_percent, reset_at_utc }, observed_at_utc, source/account scope (non-secret), connection status. Validate finite values in [0,100], unknown fields tolerated; invalid window becomes unknown. Derive display integer floor (never round a nonzero fraction to 100; show <1% if positive below 1). Keep raw values for thresholds. Use monotonic time for freshness while running, wall clock for reset dates. On reset deadline show “Ожидается обновление”, request refresh, never fabricate 100%.
 ## Windows

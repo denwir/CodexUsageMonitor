@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)] [string] $Tag,
     [Parameter(Mandatory)] [string] $Executable,
-    [Parameter(Mandatory)] [string] $OutputDirectory
+    [Parameter(Mandatory)] [string] $OutputDirectory,
+    [string] $SourceReference
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,7 +26,7 @@ try {
     $archive = Join-Path $output $archiveName
     New-Item -ItemType Directory -Path (Join-Path $stage 'LICENSES') | Out-Null
     Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'codex-usage-monitor.exe')
-    Copy-Item -LiteralPath 'LICENSE', 'README.md', 'config.example.toml' -Destination $stage
+    Copy-Item -LiteralPath 'LICENSE', 'README.md', 'CHANGELOG.md', 'PROTOCOL.md', 'config.example.toml' -Destination $stage
     $docs = New-Item -ItemType Directory -Path (Join-Path $stage 'docs')
     Copy-Item -LiteralPath 'docs/STATUS.md', 'docs/screenshots' -Destination $docs.FullName -Recurse
     Copy-Item -LiteralPath (Join-Path $sysroot 'share/doc/rust/COPYRIGHT-library.html') -Destination (Join-Path $stage 'LICENSES/Rust-COPYRIGHT-library.html')
@@ -40,7 +41,7 @@ try {
         "$($dependency.name) $($dependency.version): $($dependency.license ?? $dependency.license_file)"
     }
     $index | Set-Content -LiteralPath (Join-Path $stage 'LICENSES/INDEX.txt') -Encoding utf8
-    $source = "https://github.com/denwir/CodexUsageMonitor/tree/$Tag"
+    $source = if ($SourceReference) { $SourceReference } else { "https://github.com/denwir/CodexUsageMonitor/tree/$Tag" }
     $signature = (Get-AuthenticodeSignature -LiteralPath $exe).Status
     @("Source: $source", "Authenticode: $signature") | Set-Content -LiteralPath (Join-Path $stage 'BUILD-INFO.txt') -Encoding ascii
     $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
