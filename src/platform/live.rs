@@ -9,6 +9,7 @@ use windows::Win32::{
 use crate::{
     config::ProviderConfig,
     domain::{clock::SystemClock, state::Failure},
+    history::Capture,
     provider::app_server::{ProviderError, ProviderUpdate, Worker},
 };
 
@@ -22,7 +23,11 @@ pub(super) struct Live {
 }
 
 impl Live {
-    pub fn start(hwnd: HWND, config: ProviderConfig) -> std::io::Result<Self> {
+    pub fn start(
+        hwnd: HWND,
+        config: ProviderConfig,
+        history: Option<Capture>,
+    ) -> std::io::Result<Self> {
         let handle = hwnd.0 as isize;
         let (config, mut settings) = watch::channel((0, config));
         let (refresh, mut requests) = mpsc::channel(1);
@@ -59,7 +64,11 @@ impl Live {
                 runtime.block_on(async {
                     loop {
                         let (revision, config) = settings.borrow_and_update().clone();
-                        let mut worker = Worker::start(config, SystemClock);
+                        let history = history.clone().map(|mut history| {
+                            history.stale_after = config.stale_seconds;
+                            history
+                        });
+                        let mut worker = Worker::start_with_history(config, SystemClock, history);
                         let next = loop {
                             tokio::select! {
                                 biased;

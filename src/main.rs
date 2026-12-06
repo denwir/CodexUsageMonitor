@@ -27,9 +27,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let default_gui = cfg!(windows) && !live && explicit.is_none();
-    let (config_path, (config, issue)) = if let Some(path) = explicit {
+    let (config_path, (config, issue), is_portable) = if let Some(path) = explicit {
         let loaded = Config::load(&path);
-        (Some(path), loaded)
+        let is_portable = portable || loaded.0.general.portable;
+        (Some(path), loaded, is_portable)
     } else {
         let fallback = env::var_os("LOCALAPPDATA")
             .filter(|path| !path.is_empty())
@@ -49,9 +50,9 @@ fn main() -> ExitCode {
         match beside_exe {
             Some(path) => {
                 let loaded = Config::load(&path);
-                (Some(path), loaded)
+                (Some(path), loaded, true)
             }
-            None => (fallback, profile),
+            None => (fallback, profile, false),
         }
     };
     if let Some(issue) = issue {
@@ -63,7 +64,7 @@ fn main() -> ExitCode {
             if !tray {
                 codex_usage_monitor::platform::detach_console();
             }
-            return match codex_usage_monitor::platform::run_tray(config, config_path) {
+            return match codex_usage_monitor::platform::run_tray(config, config_path, is_portable) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("Область уведомлений недоступна ({error}).");
@@ -73,6 +74,7 @@ fn main() -> ExitCode {
         }
         #[cfg(not(windows))]
         {
+            let _ = (config_path, is_portable);
             eprintln!("Режим области уведомлений доступен в Windows.");
             return ExitCode::FAILURE;
         }

@@ -18,6 +18,8 @@ use crate::domain::{
 };
 
 use super::protocol::{self, Account, Wire};
+#[cfg(windows)]
+use crate::history::Capture;
 
 const EVENT_COOLDOWN: Duration = Duration::from_secs(5);
 const CHILD_GRACE: Duration = Duration::from_millis(750);
@@ -62,6 +64,8 @@ pub struct ProviderUpdate {
     pub error: Option<ProviderError>,
     pub account_epoch: u64,
     pub plan: Option<&'static str>,
+    pub confirmed_at: Option<std::time::Instant>,
+    pub notification_scope: Option<String>,
 }
 
 pub struct Worker {
@@ -73,21 +77,50 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(config: ProviderConfig, clock: impl Clock + Send + Sync + 'static) -> Self {
+        Self::start_inner(
+            config,
+            clock,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn start_with_history(
+        config: ProviderConfig,
+        clock: impl Clock + Send + Sync + 'static,
+        history: Option<Capture>,
+    ) -> Self {
+        Self::start_inner(config, clock, history)
+    }
+
+    fn start_inner(
+        config: ProviderConfig,
+        clock: impl Clock + Send + Sync + 'static,
+        #[cfg(windows)] history: Option<Capture>,
+    ) -> Self {
         let interval = Duration::from_secs(config.refresh_seconds);
         let deadline = Duration::from_secs(config.request_timeout_seconds);
         let executable = config.executable;
-        Self::spawn(interval, deadline, clock, move || {
-            let path = find_executable(executable.as_deref())?;
-            let mut command = Command::new(path);
-            command.args([
-                "app-server",
-                "--listen",
-                "stdio://",
-                "-c",
-                "analytics.enabled=false",
-            ]);
-            Session::spawn(command)
-        })
+        Self::spawn(
+            interval,
+            deadline,
+            clock,
+            move || {
+                let path = find_executable(executable.as_deref())?;
+                let mut command = Command::new(path);
+                command.args([
+                    "app-server",
+                    "--listen",
+                    "stdio://",
+                    "-c",
+                    "analytics.enabled=false",
+                ]);
+                Session::spawn(command)
+            },
+            #[cfg(windows)]
+            history,
+        )
     }
 
     fn spawn(
@@ -95,6 +128,7 @@ impl Worker {
         deadline: Duration,
         clock: impl Clock + Send + Sync + 'static,
         connect: impl FnMut() -> Result<Session, ProviderError> + Send + 'static,
+        #[cfg(windows)] history: Option<Capture>,
     ) -> Self {
         let (refresh, requests) = mpsc::channel(1);
         let (stop, stopped) = oneshot::channel();
@@ -107,6 +141,8 @@ impl Worker {
             requests,
             stopped,
             publish,
+            #[cfg(windows)]
+            history,
         };
         let task = tokio::spawn(worker.run());
         Self {
@@ -198,6 +234,8 @@ struct WorkerLoop<C, F> {
     requests: mpsc::Receiver<()>,
     stopped: oneshot::Receiver<()>,
     publish: watch::Sender<ProviderUpdate>,
+    #[cfg(windows)]
+    history: Option<Capture>,
 }
 
 impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
@@ -219,6 +257,8 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
                 _ = &mut self.stopped => break,
                 result = timeout(self.deadline, Self::poll(
                     &mut self.connect, &self.clock, &self.publish, &mut session, &mut account_key, &mut update,
+                    #[cfg(windows)]
+                    self.history.as_ref(),
                 )) => {
                     result.unwrap_or(Err(ProviderError::Timeout))
                 },
@@ -226,6 +266,10 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
             // Drain in-flight requests before publishing completion to the consumer.
             let _ = self.requests.try_recv();
             if let Err(error) = result {
+                #[cfg(windows)]
+                if let Some(history) = &self.history {
+                    history.interrupt();
+                }
                 if error.invalidate_account() {
                     account_key = None;
                 }
@@ -263,6 +307,10 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
                         }
                     } => match message {
                         Ok(message) if protocol::account_changed(&message) => {
+                            #[cfg(windows)]
+                            if let Some(history) = &self.history {
+                                history.interrupt();
+                            }
                             account_key = None;
                             update.clear_account();
                             continue 'work;
@@ -275,6 +323,10 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
                             }
                         },
                         Err(error) => {
+                            #[cfg(windows)]
+                            if let Some(history) = &self.history {
+                                history.interrupt();
+                            }
                             if !account_key.as_ref().is_some_and(Account::identifiable) {
                                 update.state.clear_reading();
                             }
@@ -311,7 +363,10 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
         session: &mut Option<Session>,
         account_key: &mut Option<Account>,
         update: &mut ProviderUpdate,
+        #[cfg(windows)] history: Option<&Capture>,
     ) -> Result<(), ProviderError> {
+        #[cfg(windows)]
+        let capture = history.and_then(|history| Some((history, history.generation()?)));
         let new_session = session.is_none();
         let active = match session {
             Some(active) => active,
@@ -330,13 +385,31 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
             publish.send_replace(update.clone());
         }
         update.plan = account.display_plan();
-        *account_key = Some(account);
+        let account = account_key.insert(account);
         let limits = active.wire.request("account/rateLimits/read", None).await?;
         let observed = clock.now();
-        update.state.refreshed(
-            protocol::normalize(&limits, observed.utc)?,
-            observed.monotonic,
-        );
+        let snapshot = protocol::normalize(&limits, observed.utc)?;
+        #[cfg(windows)]
+        {
+            update.notification_scope =
+                history.and_then(|history| account.history_scope(&limits, history.identity_key()?));
+            if let Some((history, generation)) = capture
+                && history.generation() == Some(generation)
+                && let Some(scope) = &update.notification_scope
+            {
+                history.record(
+                    generation,
+                    observed,
+                    snapshot.clone(),
+                    scope.clone(),
+                    update.plan,
+                );
+            } else if let Some(history) = history {
+                history.interrupt();
+            }
+        }
+        update.confirmed_at = Some(observed.monotonic);
+        update.state.refreshed(snapshot, observed.monotonic);
         Ok(())
     }
 }
@@ -352,6 +425,8 @@ fn fail(update: &mut ProviderUpdate, error: ProviderError) {
 impl ProviderUpdate {
     fn clear_account(&mut self) {
         self.state.clear_reading();
+        self.confirmed_at = None;
+        self.notification_scope = None;
         self.plan = None;
         self.account_epoch = self.account_epoch.wrapping_add(1);
     }
@@ -476,6 +551,7 @@ mod windows_tests {
                 utc: UNIX_EPOCH,
             }),
             connect,
+            None,
         )
     }
 
@@ -490,6 +566,55 @@ mod windows_tests {
         .unwrap()
         .unwrap()
         .clone()
+    }
+
+    #[tokio::test]
+    async fn confirmed_poll_reaches_local_history_and_reopens_without_duplicate_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        let trace = Trace::new();
+        for _ in 0..2 {
+            let history = crate::history::History::start(
+                Some(path.clone()),
+                Default::default(),
+                false,
+                || {},
+            )
+            .unwrap();
+            timeout(TEST_DEADLINE, async {
+                while history.capture.identity_key().is_none() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let fixture_trace = trace.0.clone();
+            let mut worker = Worker::spawn(
+                Duration::from_secs(120),
+                TEST_DEADLINE,
+                FixedClock(TimeSample {
+                    monotonic: Monotonic::now(),
+                    utc: UNIX_EPOCH + Duration::from_secs(4_102_444_800),
+                }),
+                move || fixture("history", Some(&fixture_trace)),
+                Some(history.capture.clone()),
+            );
+            status(&mut worker, Connection::Online).await;
+            worker.shutdown().await.unwrap();
+            drop(history);
+
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let rows: (i64, i64, i64) = db.query_row(
+                "SELECT count(*), count(DISTINCT scope_id), min(length(scope_id)) FROM usage_samples",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!(rows, (2, 1, 64));
+        }
+        assert_eq!(
+            trace.read().lines().filter(|line| *line == "read").count(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -628,6 +753,7 @@ mod windows_tests {
                 utc: UNIX_EPOCH,
             }),
             || fixture("hang", None),
+            None,
         );
         let offline = status(&mut worker, Connection::Offline).await;
         assert_eq!(offline.error, Some(ProviderError::Timeout));

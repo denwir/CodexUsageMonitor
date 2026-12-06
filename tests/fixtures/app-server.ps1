@@ -33,9 +33,11 @@ while ($null -ne ($line = [Console]::ReadLine())) {
                 continue
             }
             $name = if ($mode -eq 'switch' -and $accountReads -gt 1) { 'second' } else { 'first' }
-            Send-Frame @{ id = $request.id; result = @{
+            $result = @{
                 account = @{ type = 'chatgpt'; email = "$name@example.invalid"; planType = 'plus' }
-            } }
+            }
+            if ($mode -eq 'history') { $result.workspaceRouting = @{ chatgptAccountId = 'synthetic-workspace' } }
+            Send-Frame @{ id = $request.id; result = $result }
         }
         'account/rateLimits/read' {
             if ($trace) { [IO.File]::AppendAllText($trace, "read`n") }
@@ -53,11 +55,17 @@ while ($null -ne ($line = [Console]::ReadLine())) {
                     authMode = 'chatgpt'; planType = 'plus'; reason = $null
                 } }
             }
-            Send-Frame @{ id = $request.id; result = @{ rateLimits = @{
+            $result = @{ rateLimits = @{
                 limitId = 'codex'
                 primary = @{ windowDurationMins = 300; usedPercent = 27 }
                 secondary = @{ windowDurationMins = 10080; usedPercent = 44 }
-            } } }
+            } }
+            if ($mode -eq 'history') {
+                $result.accountId = 'synthetic-workspace'
+                $result.rateLimits.primary.resetsAt = 4102449800
+                $result.rateLimits.secondary.resetsAt = 4102544800
+            }
+            Send-Frame @{ id = $request.id; result = $result }
             if ($accountReads -eq 1 -and $mode -in 'routing', 'logout') {
                 while (![IO.File]::Exists("$trace.go")) { Start-Sleep -Milliseconds 30 }
                 if ($mode -eq 'routing') {

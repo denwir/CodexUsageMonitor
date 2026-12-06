@@ -29,9 +29,9 @@ use windows::{
     core::{Error, PCWSTR, Result, w},
 };
 
-use super::{CLOSE_SETTINGS, SAVE_SETTINGS, Window, popup::local, wide};
+use super::{CLEAR_HISTORY, CLOSE_SETTINGS, SAVE_SETTINGS, Window, popup::local, wide};
 use crate::{
-    config::{Config, Locale, Mode, Theme, WidgetPosition},
+    config::{Config, Locale, Mode, PopupMode, Theme, WidgetPosition},
     ui::{Palette, Tokens, px},
 };
 use appearance::{Appearance, Control, Kind};
@@ -49,6 +49,25 @@ const EXECUTABLE: usize = 2109;
 const APPLY: usize = 2110;
 const CANCEL: usize = 2111;
 const POSITION: usize = 2112;
+const HISTORY: usize = 2113;
+const RETENTION: usize = 2114;
+const CLEAR_SAMPLES: usize = 2115;
+const HISTORY_STATUS: usize = 2116;
+const FORECAST: usize = 2117;
+const PACE: usize = 2118;
+const CHARTS: usize = 2119;
+const POPUP_MODE: usize = 2120;
+const NOTIFY_FORECAST: usize = 2121;
+const NOTIFY_EXHAUSTED: usize = 2122;
+const NOTIFY_RESET: usize = 2123;
+const NOTIFY_PACE: usize = 2124;
+const NOTIFY_SPIKE: usize = 2125;
+const NOTIFY_LOST: usize = 2126;
+const NOTIFY_RESTORED: usize = 2127;
+const QUIET_HOURS: usize = 2128;
+const QUIET_START: usize = 2129;
+const QUIET_END: usize = 2130;
+const RETENTION_DAYS: [u8; 3] = [7, 30, 90];
 const POSITIONS: [Option<WidgetPosition>; 5] = [
     None,
     Some(WidgetPosition::Left),
@@ -58,10 +77,16 @@ const POSITIONS: [Option<WidgetPosition>; 5] = [
 ];
 
 const WIDTH: i32 = 620;
-const HEIGHT: i32 = 466;
-const FORM_HEIGHT: i32 = 419;
+const HEIGHT: i32 = 852;
+const FORM_HEIGHT: i32 = 805;
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
-const PANELS: [[i32; 4]; 3] = [[16, 42, 588, 122], [16, 169, 588, 99], [16, 273, 588, 136]];
+const PANELS: [[i32; 4]; 5] = [
+    [16, 42, 588, 122],
+    [16, 169, 588, 99],
+    [16, 273, 588, 136],
+    [16, 414, 588, 181],
+    [16, 600, 588, 195],
+];
 
 pub(super) struct Dialog {
     window: Window,
@@ -181,6 +206,16 @@ fn fit_window(work: RECT, dpi: u32, saved: Option<POINT>) -> Result<RECT> {
 }
 
 impl Dialog {
+    pub fn set_history_message(&self, message: &str) {
+        // SAFETY: The UI owns the form and the buffer stays live for SetWindowTextW.
+        unsafe {
+            if let Ok(status) = GetDlgItem(Some(self.appearance.form), HISTORY_STATUS as i32) {
+                let text = wide(message);
+                let _ = SetWindowTextW(status, PCWSTR(text.as_ptr()));
+            }
+        }
+    }
+
     pub fn hwnd(&self) -> HWND {
         self.window.0
     }
@@ -515,16 +550,169 @@ impl Dialog {
                 Kind::Hint,
                 0,
             )?;
+            label("Smart Monitor", [28, 419, 390, 17], Kind::Section, 0)?;
+            checkbox(
+                HISTORY,
+                t("Сохранять историю лимитов", "Save usage history"),
+                config.history.enabled,
+                [28, 440, 276, 24],
+            )?;
+            combo(
+                RETENTION,
+                t("Срок хранения", "Keep history for"),
+                316,
+                440,
+                &[
+                    t("7 дней", "7 days"),
+                    t("30 дней", "30 days"),
+                    t("90 дней", "90 days"),
+                ],
+                RETENTION_DAYS
+                    .iter()
+                    .position(|days| *days == config.history.retention_days)
+                    .unwrap_or(1),
+            )?;
+            control(
+                w!("BUTTON"),
+                &wide(t("Очистить историю", "Clear history")),
+                CLEAR_SAMPLES,
+                WS_TABSTOP,
+                [28, 472, 154, 28],
+                Kind::Button,
+            )?;
+            control(
+                w!("STATIC"),
+                &[0],
+                HISTORY_STATUS,
+                WINDOW_STYLE(SS_NOPREFIX.0),
+                [190, 482, 126, 16],
+                Kind::Hint,
+            )?;
+            for (id, caption, enabled, y) in [
+                (
+                    FORECAST,
+                    t("Показывать прогноз", "Show forecast"),
+                    config.analytics.forecast_enabled,
+                    507,
+                ),
+                (
+                    PACE,
+                    t("Показывать Usage Pace", "Show Usage Pace"),
+                    config.analytics.pace_enabled,
+                    533,
+                ),
+                (
+                    CHARTS,
+                    t("Показывать мини-графики", "Show mini charts"),
+                    config.analytics.mini_charts_enabled,
+                    559,
+                ),
+            ] {
+                checkbox(id, caption, enabled, [28, y, 276, 24])?;
+            }
+            combo(
+                POPUP_MODE,
+                t("Панель подробностей", "Details panel"),
+                316,
+                507,
+                &[t("Компактная", "Compact"), t("Расширенная", "Expanded")],
+                usize::from(config.smart_monitor.popup_mode == PopupMode::Expanded),
+            )?;
+            label(
+                t("Умные уведомления", "Smart notifications"),
+                [28, 605, 390, 17],
+                Kind::Section,
+                0,
+            )?;
+            let smart = config.notifications.smart;
+            for (id, caption, enabled, x, y) in [
+                (
+                    NOTIFY_FORECAST,
+                    t("Прогноз исчерпания", "Forecasted exhaustion"),
+                    smart.forecast_risk,
+                    28,
+                    628,
+                ),
+                (
+                    NOTIFY_EXHAUSTED,
+                    t("Исчерпание лимита", "Limit exhausted"),
+                    smart.limit_exhausted,
+                    316,
+                    628,
+                ),
+                (
+                    NOTIFY_RESET,
+                    t("Восстановление лимита", "Limit reset"),
+                    smart.limit_reset,
+                    28,
+                    654,
+                ),
+                (
+                    NOTIFY_PACE,
+                    t("Высокий Usage Pace", "High usage pace"),
+                    smart.high_usage_pace,
+                    316,
+                    654,
+                ),
+                (
+                    NOTIFY_SPIKE,
+                    t("Всплеск расхода", "Usage spike"),
+                    smart.usage_spike,
+                    28,
+                    680,
+                ),
+                (
+                    NOTIFY_LOST,
+                    t("Потеря подключения", "Connection lost"),
+                    smart.connection_lost,
+                    316,
+                    680,
+                ),
+                (
+                    NOTIFY_RESTORED,
+                    t("Восстановление подключения", "Connection restored"),
+                    smart.connection_restored,
+                    28,
+                    706,
+                ),
+                (
+                    QUIET_HOURS,
+                    t("Тихие часы", "Quiet hours"),
+                    config.notifications.quiet_hours.enabled,
+                    316,
+                    706,
+                ),
+            ] {
+                checkbox(id, caption, enabled, [x, y, 276, 24])?;
+            }
+            edit(
+                QUIET_START,
+                t("Начало тихих часов", "Quiet hours start"),
+                &wide(&config.notifications.quiet_hours.start),
+                28,
+                735,
+                276,
+                false,
+            )?;
+            edit(
+                QUIET_END,
+                t("Конец тихих часов", "Quiet hours end"),
+                &wide(&config.notifications.quiet_hours.end),
+                316,
+                735,
+                276,
+                false,
+            )?;
             label(
                 t("Конфигурация", "Configuration"),
-                [16, 426, 380, 15],
+                [16, 812, 380, 15],
                 Kind::Caption,
                 0,
             )?;
             let config_path = path.map_or_else(|| "—".into(), |p| p.display().to_string());
             label(
                 &config_path,
-                [16, 442, 380, 15],
+                [16, 828, 380, 15],
                 Kind::Caption,
                 SS_PATHELLIPSIS.0,
             )?;
@@ -533,7 +721,7 @@ impl Dialog {
                 &wide(t("Отмена", "Cancel")),
                 CANCEL,
                 WS_TABSTOP,
-                [412, 428, 92, 30],
+                [412, 814, 92, 30],
                 Kind::Button,
             )?;
             control(
@@ -541,7 +729,7 @@ impl Dialog {
                 &wide(t("Сохранить", "Save")),
                 APPLY,
                 WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                [512, 428, 92, 30],
+                [512, 814, 92, 30],
                 Kind::Button,
             )?;
             let appearance = Box::new(Appearance::new(
@@ -607,10 +795,47 @@ impl Dialog {
             next.limits.critical_percent = u8::try_from(number(CRITICAL)?).map_err(|_| invalid)?;
             next.general.autostart = checked(AUTOSTART)?;
             next.general.notifications = checked(NOTIFICATIONS)?;
+            next.history.enabled = checked(HISTORY)?;
+            next.analytics.forecast_enabled = checked(FORECAST)?;
+            next.analytics.pace_enabled = checked(PACE)?;
+            next.analytics.mini_charts_enabled = checked(CHARTS)?;
+            next.smart_monitor.popup_mode = if choice(POPUP_MODE)? == 0 {
+                PopupMode::Compact
+            } else {
+                PopupMode::Expanded
+            };
+            let smart = &mut next.notifications.smart;
+            smart.forecast_risk = checked(NOTIFY_FORECAST)?;
+            smart.limit_exhausted = checked(NOTIFY_EXHAUSTED)?;
+            smart.limit_reset = checked(NOTIFY_RESET)?;
+            smart.high_usage_pace = checked(NOTIFY_PACE)?;
+            smart.usage_spike = checked(NOTIFY_SPIKE)?;
+            smart.connection_lost = checked(NOTIFY_LOST)?;
+            smart.connection_restored = checked(NOTIFY_RESTORED)?;
+            let quiet = &mut next.notifications.quiet_hours;
+            quiet.enabled = checked(QUIET_HOURS)?;
+            quiet.start = String::from_utf16_lossy(&text(QUIET_START)?)
+                .trim()
+                .to_owned();
+            quiet.end = String::from_utf16_lossy(&text(QUIET_END)?)
+                .trim()
+                .to_owned();
+            next.history.retention_days = *RETENTION_DAYS
+                .get(choice(RETENTION)? as usize)
+                .ok_or(invalid)?;
             let path = text(EXECUTABLE)?;
             next.provider.executable =
                 (!path.is_empty()).then(|| PathBuf::from(OsString::from_wide(&path)));
-            next.validate().map_err(|_| invalid)?;
+            next.validate().map_err(|error| {
+                if error == crate::config::ConfigIssue::InvalidQuietHours {
+                    t(
+                        "Введите время тихих часов в формате ЧЧ:ММ.",
+                        "Enter quiet hours in HH:MM format.",
+                    )
+                } else {
+                    invalid
+                }
+            })?;
             Ok(next)
         }
     }
@@ -626,12 +851,13 @@ unsafe extern "system" fn dialog_proc(
         WM_CLOSE => CLOSE_SETTINGS,
         WM_COMMAND if key.0 & 0xFFFF == APPLY => SAVE_SETTINGS,
         WM_COMMAND if key.0 & 0xFFFF == CANCEL => CLOSE_SETTINGS,
+        WM_COMMAND if key.0 & 0xFFFF == CLEAR_SAMPLES => CLEAR_HISTORY,
         // SAFETY: The callback is on the UI thread and the dialog owns the attached appearance.
         _ => return unsafe { appearance::dispatch(hwnd, message, key, param) },
     };
     // SAFETY: The owner is obtained from USER32 and no pointers are sent in messages.
     unsafe {
-        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+        if let Ok(owner) = GetWindow(GetAncestor(hwnd, GA_ROOT), GW_OWNER) {
             let _ = PostMessageW(Some(owner), notify, WPARAM(0), LPARAM(0));
         }
     }

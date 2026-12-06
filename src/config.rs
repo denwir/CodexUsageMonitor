@@ -14,6 +14,162 @@ pub struct Config {
     pub provider: ProviderConfig,
     pub limits: LimitsConfig,
     pub general: GeneralConfig,
+    pub history: HistoryConfig,
+    pub analytics: AnalyticsConfig,
+    pub smart_monitor: SmartMonitorConfig,
+    pub notifications: NotificationConfig,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnalyticsConfig {
+    pub forecast_enabled: bool,
+    pub pace_enabled: bool,
+    pub mini_charts_enabled: bool,
+}
+
+impl Default for AnalyticsConfig {
+    fn default() -> Self {
+        Self {
+            forecast_enabled: true,
+            pace_enabled: true,
+            mini_charts_enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PopupMode {
+    Compact,
+    #[default]
+    Expanded,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmartMonitorConfig {
+    pub popup_mode: PopupMode,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationConfig {
+    pub smart: SmartNotifications,
+    pub quiet_hours: QuietHours,
+    pub dnd: DoNotDisturb,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmartNotifications {
+    pub forecast_risk: bool,
+    pub limit_exhausted: bool,
+    pub limit_reset: bool,
+    pub high_usage_pace: bool,
+    pub usage_spike: bool,
+    pub connection_lost: bool,
+    pub connection_restored: bool,
+}
+
+impl Default for SmartNotifications {
+    fn default() -> Self {
+        Self {
+            forecast_risk: true,
+            limit_exhausted: true,
+            limit_reset: true,
+            high_usage_pace: false,
+            usage_spike: false,
+            connection_lost: false,
+            connection_restored: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "mode", content = "expires", rename_all = "snake_case")]
+pub enum DoNotDisturb {
+    #[default]
+    Off,
+    OneHour(u64),
+    FourHours(u64),
+    UntilTomorrow(u32),
+    Manual,
+}
+
+impl DoNotDisturb {
+    pub fn effective(self, utc_seconds: u64, date: u32) -> Self {
+        match self {
+            Self::OneHour(until) | Self::FourHours(until) if utc_seconds >= until => Self::Off,
+            Self::UntilTomorrow(today) if date > today => Self::Off,
+            other => other,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuietHours {
+    pub enabled: bool,
+    pub start: String,
+    pub end: String,
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start: "23:00".into(),
+            end: "08:00".into(),
+        }
+    }
+}
+
+impl QuietHours {
+    pub fn contains(&self, minute: u16) -> bool {
+        let Some((start, end)) = parse_hhmm(&self.start).zip(parse_hhmm(&self.end)) else {
+            return false;
+        };
+        if self.enabled && start > end {
+            minute >= start || minute < end
+        } else {
+            self.enabled && (start..end).contains(&minute)
+        }
+    }
+}
+
+fn parse_hhmm(text: &str) -> Option<u16> {
+    let (hour, minute) = text.split_once(':')?;
+    if hour.len() != 2
+        || minute.len() != 2
+        || !hour
+            .bytes()
+            .chain(minute.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour = hour.parse::<u16>().ok()?;
+    let minute = minute.parse::<u16>().ok()?;
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryConfig {
+    pub enabled: bool,
+    pub retention_days: u8,
+    pub checkpoint_seconds: u16,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention_days: 30,
+            checkpoint_seconds: 300,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -112,6 +268,8 @@ pub enum ConfigIssue {
     InvalidToml,
     InvalidThresholds,
     InvalidProviderSettings,
+    InvalidHistorySettings,
+    InvalidQuietHours,
 }
 
 #[cfg(any(windows, test))]
@@ -149,6 +307,18 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigIssue> {
         if Thresholds::new(self.limits.warning_percent, self.limits.critical_percent).is_none() {
             return Err(ConfigIssue::InvalidThresholds);
+        }
+        if !matches!(self.history.retention_days, 7 | 30 | 90)
+            || !(1..=300).contains(&self.history.checkpoint_seconds)
+        {
+            return Err(ConfigIssue::InvalidHistorySettings);
+        }
+        let quiet_hours = &self.notifications.quiet_hours;
+        if parse_hhmm(&quiet_hours.start)
+            .zip(parse_hhmm(&quiet_hours.end))
+            .is_none()
+        {
+            return Err(ConfigIssue::InvalidQuietHours);
         }
         let provider = &self.provider;
         if provider.refresh_seconds == 0
@@ -249,6 +419,35 @@ pub fn writable_portable_path(executable: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_hours_cross_midnight_and_snooze_survives_round_trip() {
+        let mut config = Config::default();
+        config.notifications.quiet_hours.enabled = true;
+        config.notifications.dnd = DoNotDisturb::UntilTomorrow(20261206);
+        let restored = Config::parse(&toml::to_string(&config).unwrap()).unwrap();
+        let quiet = restored.notifications.quiet_hours;
+        assert!(quiet.contains(23 * 60));
+        assert!(quiet.contains(7 * 60 + 59));
+        assert!(!quiet.contains(8 * 60));
+        assert!(!quiet.contains(22 * 60 + 59));
+        assert_eq!(
+            restored.notifications.dnd.effective(123, 20261206),
+            DoNotDisturb::UntilTomorrow(20261206)
+        );
+        assert_eq!(
+            restored.notifications.dnd.effective(124, 20261207),
+            DoNotDisturb::Off
+        );
+        assert_eq!(
+            DoNotDisturb::OneHour(500).effective(500, 20261206),
+            DoNotDisturb::Off
+        );
+        assert_eq!(
+            Config::parse("[notifications.quiet_hours]\nstart = \"24:00\""),
+            Err(ConfigIssue::InvalidQuietHours)
+        );
+    }
 
     #[test]
     fn stages_atomic_replacement_and_protects_nonmatching_files() {

@@ -12,6 +12,7 @@ const MAX_FRAME: usize = 1024 * 1024;
 pub(super) struct Account {
     email: Option<String>,
     plan: Option<String>,
+    workspace: Option<String>,
 }
 
 impl Account {
@@ -21,6 +22,24 @@ impl Account {
 
     pub(super) fn identifiable(&self) -> bool {
         self.email.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn history_scope(&self, limits: &Value, key: &[u8; 32]) -> Option<String> {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let email = self.email.as_deref()?;
+        let workspace = self.workspace.as_deref()?;
+        if limits.get("accountId")?.as_str()? != workspace {
+            return None;
+        }
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
+        mac.update(b"CodexUsageMonitor history scope v1");
+        mac.update(&(workspace.len() as u64).to_le_bytes());
+        mac.update(workspace.as_bytes());
+        mac.update(email.as_bytes());
+        Some(format!("{:x}", mac.finalize().into_bytes()))
     }
 
     pub(super) fn display_plan(&self) -> Option<&'static str> {
@@ -53,6 +72,12 @@ pub(super) fn account(result: &Value) -> Result<Account, ProviderError> {
             plan: account
                 .get("planType")
                 .and_then(Value::as_str)
+                .map(str::to_owned),
+            workspace: result
+                .get("workspaceRouting")
+                .and_then(|routing| routing.get("chatgptAccountId"))
+                .and_then(Value::as_str)
+                .filter(|workspace| !workspace.is_empty())
                 .map(str::to_owned),
         }),
         Some(_) => Err(ProviderError::Unsupported),
@@ -262,6 +287,31 @@ pub(super) fn account_changed(message: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn history_scope_requires_matching_workspace_and_separates_users() {
+        let scope = |email, workspace, limit_workspace| {
+            let account = account(&json!({
+                "account": {"type": "chatgpt", "email": email, "planType": "plus"},
+                "workspaceRouting": {"chatgptAccountId": workspace},
+            }))
+            .unwrap();
+            account.history_scope(&json!({"accountId": limit_workspace}), &[13; 32])
+        };
+        let first = scope("first@example.invalid", "one", "one").unwrap();
+        assert_eq!(
+            scope("first@example.invalid", "one", "one"),
+            Some(first.clone())
+        );
+        assert_ne!(
+            scope("second@example.invalid", "one", "one"),
+            Some(first.clone())
+        );
+        assert_ne!(scope("first@example.invalid", "two", "two"), Some(first));
+        assert_eq!(scope("first@example.invalid", "one", "two"), None);
+        assert_eq!(scope("first@example.invalid", "", ""), None);
+    }
     use tokio::io::{BufReader, duplex, sink};
 
     #[test]

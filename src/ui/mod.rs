@@ -73,10 +73,29 @@ pub(crate) struct Font {
 pub(crate) struct Popup {
     pub width: i32,
     pub height: i32,
+    pub expanded_width: i32,
+    pub expanded_height: i32,
+    pub card_gap: f32,
+    pub chart_height: f32,
     pub radius: i32,
     pub padding: i32,
     pub ring_diameter: f32,
     pub ring_stroke: f32,
+}
+
+impl Popup {
+    pub fn expanded_fits(&self, work: Rect, dpi: u32) -> bool {
+        px(self.expanded_width, dpi) <= work.width()
+            && px(self.expanded_height, dpi) <= work.height()
+    }
+
+    pub fn size(&self, expanded: bool) -> (i32, i32) {
+        if expanded {
+            (self.expanded_width, self.expanded_height)
+        } else {
+            (self.width, self.height)
+        }
+    }
 }
 
 #[derive(Deserialize)]

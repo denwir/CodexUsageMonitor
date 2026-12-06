@@ -1,0 +1,564 @@
+mod sqlite;
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
+
+use tokio::sync::watch;
+
+use crate::analytics::{self, Forecast, Observation, Policy, WindowAnalytics};
+use crate::config::HistoryConfig;
+use crate::domain::clock::TimeSample;
+use crate::domain::notifications::Notice;
+use crate::domain::usage::UsageSnapshot;
+
+use sqlite::Store;
+
+const RETRY: Duration = Duration::from_secs(30);
+const DAY: Duration = Duration::from_secs(86_400);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Status {
+    Disabled,
+    Saving,
+    Ready,
+    Unavailable,
+    Cleared,
+}
+
+#[derive(Clone, Copy)]
+struct Control {
+    config: HistoryConfig,
+    notifications: bool,
+    clear: u64,
+    generation: u64,
+    stop: bool,
+}
+
+enum Event {
+    Wake,
+    Reserve(Delivery),
+    Sample {
+        generation: u64,
+        continuity: u64,
+        snapshot: UsageSnapshot,
+        observed: TimeSample,
+        stale_after: u64,
+        scope: String,
+        plan: Option<&'static str>,
+    },
+}
+
+pub(crate) struct Delivery {
+    pub notice: Notice,
+    pub scope: String,
+    pub at: SystemTime,
+    pub observation: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Capture {
+    events: SyncSender<Event>,
+    control: watch::Receiver<Control>,
+    key: Arc<OnceLock<[u8; 32]>>,
+    continuity: Arc<AtomicU64>,
+    pub stale_after: u64,
+}
+
+impl Capture {
+    pub fn generation(&self) -> Option<u64> {
+        let control = *self.control.borrow();
+        if !control.config.enabled || control.stop {
+            return None;
+        }
+        Some(control.generation)
+    }
+
+    pub fn identity_key(&self) -> Option<&[u8; 32]> {
+        self.key.get()
+    }
+
+    pub fn record(
+        &self,
+        generation: u64,
+        observed: TimeSample,
+        snapshot: UsageSnapshot,
+        scope: String,
+        plan: Option<&'static str>,
+    ) {
+        if self
+            .events
+            .try_send(Event::Sample {
+                generation,
+                continuity: self.continuity.load(Ordering::Relaxed),
+                snapshot,
+                observed,
+                stale_after: self.stale_after,
+                scope,
+                plan,
+            })
+            .is_err()
+        {
+            self.interrupt();
+        }
+    }
+
+    pub fn interrupt(&self) {
+        self.continuity.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct AnalyticsSnapshot {
+    pub observed_at: Instant,
+    pub utc: i64,
+    pub windows: [WindowAnalytics; 2],
+}
+
+pub(crate) struct History {
+    control: watch::Sender<Control>,
+    pub capture: Capture,
+    status: watch::Receiver<Status>,
+    analytics: watch::Receiver<Option<Arc<AnalyticsSnapshot>>>,
+    deliveries: Receiver<Delivery>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl History {
+    pub fn start(
+        path: Option<PathBuf>,
+        config: HistoryConfig,
+        notifications: bool,
+        notify: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        let (events, incoming) = mpsc::sync_channel(16);
+        let (control, settings) = watch::channel(Control {
+            config,
+            notifications,
+            clear: 0,
+            generation: 0,
+            stop: false,
+        });
+        let (publish, status) = watch::channel(if config.enabled {
+            Status::Saving
+        } else {
+            Status::Disabled
+        });
+        let (analyze, analytics) = watch::channel(None);
+        let (deliver, deliveries) = mpsc::sync_channel(16);
+        let key = Arc::new(OnceLock::new());
+        let capture = Capture {
+            events,
+            control: settings.clone(),
+            key: Arc::clone(&key),
+            continuity: Arc::new(AtomicU64::new(0)),
+            stale_after: 300,
+        };
+        let thread = thread::Builder::new()
+            .name("usage-history".into())
+            .spawn(move || {
+                run(
+                    path.as_deref(),
+                    incoming,
+                    settings,
+                    (publish, analyze, deliver),
+                    &key,
+                    notify,
+                )
+            })?;
+        Ok(Self {
+            control,
+            capture,
+            status,
+            analytics,
+            deliveries,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn configure(&self, config: HistoryConfig, notifications: bool) {
+        self.control.send_modify(|current| {
+            if current.config.enabled != config.enabled {
+                current.generation = current.generation.wrapping_add(1);
+            }
+            current.config = config;
+            current.notifications = notifications;
+        });
+        let _ = self.capture.events.try_send(Event::Wake);
+    }
+
+    pub fn clear(&self) {
+        self.control.send_modify(|current| {
+            current.clear = current.clear.wrapping_add(1);
+            current.generation = current.generation.wrapping_add(1);
+        });
+        let _ = self.capture.events.try_send(Event::Wake);
+    }
+
+    pub fn status(&self) -> Status {
+        let control = *self.control.borrow();
+        let status = *self.status.borrow();
+        if !control.config.enabled && status == Status::Ready {
+            Status::Disabled
+        } else {
+            status
+        }
+    }
+
+    pub fn analytics(&self, observed_at: Instant) -> Option<Arc<AnalyticsSnapshot>> {
+        self.analytics
+            .borrow()
+            .as_ref()
+            .filter(|snapshot| snapshot.observed_at == observed_at)
+            .map(Arc::clone)
+    }
+
+    pub fn reserve(&self, notice: Delivery) {
+        let _ = self.capture.events.try_send(Event::Reserve(notice));
+    }
+
+    pub fn take_deliveries(&self) -> Vec<Delivery> {
+        self.deliveries.try_iter().collect()
+    }
+}
+
+impl Drop for History {
+    fn drop(&mut self) {
+        self.control.send_modify(|current| current.stop = true);
+        let _ = self.capture.events.try_send(Event::Wake);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run(
+    path: Option<&Path>,
+    incoming: Receiver<Event>,
+    settings: watch::Receiver<Control>,
+    outputs: (
+        watch::Sender<Status>,
+        watch::Sender<Option<Arc<AnalyticsSnapshot>>>,
+        SyncSender<Delivery>,
+    ),
+    key: &OnceLock<[u8; 32]>,
+    notify: impl Fn(),
+) {
+    let (status, analysis, deliver) = outputs;
+    let mut store = None;
+    let mut cleared = 0;
+    let mut last_attempt = None::<Instant>;
+    let mut last_prune = None::<Instant>;
+    let mut previous: Option<Seen> = None;
+    let mut interrupted = false;
+    let mut event = Event::Wake;
+    loop {
+        let control = *settings.borrow();
+        let clear = cleared != control.clear;
+        let now = Instant::now();
+        let retry = last_attempt.is_none_or(|attempt| now.duration_since(attempt) >= RETRY);
+        let mut analysis_changed = false;
+        let mut delivery_ready = false;
+        let next = if control.config.enabled || control.notifications || clear {
+            let result = (|| -> Result<(), ()> {
+                let path = path.ok_or(())?;
+                if store.is_none() && (retry || clear) {
+                    last_attempt = Some(now);
+                    if let Some(parent) = path
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                    {
+                        std::fs::create_dir_all(parent).map_err(|_| ())?;
+                    }
+                    store = Some(Store::open(path).map_err(|_| ())?);
+                }
+                let db = store.as_mut().ok_or(())?;
+                if (control.config.enabled || control.notifications) && key.get().is_none() {
+                    let scope_key =
+                        sqlite::load_key(&path.with_extension("key")).map_err(|_| ())?;
+                    let _ = key.set(scope_key);
+                }
+                if clear {
+                    db.clear().map_err(|_| ())?;
+                    previous = None;
+                }
+                if last_prune.is_none_or(|pruned| now.duration_since(pruned) >= DAY) {
+                    let utc = SystemTime::now();
+                    if control.config.enabled {
+                        db.prune(utc, control.config.retention_days)
+                            .map_err(|_| ())?;
+                    }
+                    if control.notifications {
+                        db.prune_notifications(utc).map_err(|_| ())?;
+                    }
+                    last_prune = Some(now);
+                }
+                if control.notifications
+                    && let Event::Reserve(ref delivery) = event
+                    && db.reserve(delivery).map_err(|_| ())?
+                {
+                    let Event::Reserve(delivery) = std::mem::replace(&mut event, Event::Wake)
+                    else {
+                        unreachable!()
+                    };
+                    delivery_ready = deliver.try_send(delivery).is_ok();
+                }
+                if let Event::Sample {
+                    generation,
+                    continuity,
+                    snapshot,
+                    observed,
+                    stale_after,
+                    scope,
+                    plan,
+                } = &event
+                    && control.config.enabled
+                    && *generation == control.generation
+                {
+                    let valid = sqlite::WINDOWS.map(|(kind, _)| {
+                        snapshot
+                            .window(kind)
+                            .and_then(|window| window.reset_at_utc)
+                            .is_some_and(|reset| reset > observed.utc)
+                    });
+                    let connected = if interrupted {
+                        [false; 2]
+                    } else if let Some(last) = &previous {
+                        if last.scope == *scope
+                            && last.generation == *generation
+                            && last.continuity == *continuity
+                            && same_clock(last.observed, *observed)
+                        {
+                            last.valid
+                        } else {
+                            [false; 2]
+                        }
+                    } else {
+                        [true; 2]
+                    };
+                    db.record(
+                        snapshot,
+                        scope,
+                        *plan,
+                        control.config.checkpoint_seconds,
+                        connected,
+                    )
+                    .map_err(|_| ())?;
+                    let result = analyze_snapshot(
+                        db,
+                        snapshot,
+                        scope,
+                        *observed,
+                        *stale_after,
+                        control.config.checkpoint_seconds,
+                        connected,
+                    )
+                    .map_err(|_| ())?;
+                    analysis.send_replace(result.map(Arc::new));
+                    analysis_changed = true;
+                    previous = Some(Seen {
+                        scope: scope.clone(),
+                        generation: *generation,
+                        continuity: *continuity,
+                        observed: *observed,
+                        valid,
+                    });
+                    interrupted = false;
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) if clear => Status::Cleared,
+                Ok(()) if !control.config.enabled => Status::Disabled,
+                Ok(()) => Status::Ready,
+                Err(()) => {
+                    store = None;
+                    interrupted = true;
+                    Status::Unavailable
+                }
+            }
+        } else {
+            interrupted = true;
+            Status::Disabled
+        };
+        if matches!(
+            next,
+            Status::Cleared | Status::Disabled | Status::Unavailable
+        ) && analysis.borrow().is_some()
+        {
+            analysis.send_replace(None);
+            analysis_changed = true;
+        }
+        let status_changed = status.send_if_modified(|current| {
+            if *current == next
+                || (*current == Status::Cleared
+                    && matches!(next, Status::Ready | Status::Disabled)
+                    && !matches!(event, Event::Sample { .. }))
+            {
+                return false;
+            }
+            *current = next;
+            true
+        });
+        if status_changed || analysis_changed || delivery_ready {
+            notify();
+        }
+        cleared = control.clear;
+        event = if control.stop {
+            match incoming.try_recv() {
+                Ok(event) => event,
+                Err(_) => break,
+            }
+        } else {
+            match incoming.recv_timeout(RETRY) {
+                Ok(event) => event,
+                Err(mpsc::RecvTimeoutError::Timeout) => Event::Wake,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
+    }
+}
+
+struct Seen {
+    scope: String,
+    generation: u64,
+    continuity: u64,
+    observed: TimeSample,
+    valid: [bool; 2],
+}
+
+fn same_clock(before: TimeSample, after: TimeSample) -> bool {
+    let elapsed = after.monotonic.saturating_duration_since(before.monotonic);
+    after
+        .utc
+        .duration_since(before.utc)
+        .is_ok_and(|wall| wall.abs_diff(elapsed) <= Duration::from_secs(10))
+}
+
+fn analyze_snapshot(
+    db: &Store,
+    snapshot: &UsageSnapshot,
+    scope: &str,
+    observed: TimeSample,
+    stale_after: u64,
+    checkpoint: u16,
+    connected: [bool; 2],
+) -> rusqlite::Result<Option<AnalyticsSnapshot>> {
+    let Some(utc) = sqlite::timestamp(observed.utc) else {
+        return Ok(None);
+    };
+    let stale_after = i64::try_from(stale_after).unwrap_or(i64::MAX);
+    let maximum_gap = (2 * i64::from(checkpoint)).min(stale_after.saturating_mul(2));
+    let mut windows = [WindowAnalytics::default(), WindowAnalytics::default()];
+    for (index, (kind, label)) in sqlite::WINDOWS.into_iter().enumerate() {
+        let Some(window) = snapshot.window(kind) else {
+            continue;
+        };
+        let Some(reset) = window.reset_at_utc.and_then(sqlite::timestamp) else {
+            if window.remaining.percent() == 0.0 {
+                windows[index].forecast = Forecast::Exhausted;
+            }
+            continue;
+        };
+        let mut points = db.observations(
+            scope,
+            label,
+            utc.saturating_sub(Policy::for_window(kind).horizon),
+            utc,
+        )?;
+        let mut current = Observation {
+            at: utc,
+            reset,
+            remaining: window.remaining,
+            connected: connected[index],
+        };
+        if points.last().is_some_and(|point| point.at == utc) {
+            current.connected &= points.pop().is_some_and(|duplicate| duplicate.connected);
+        }
+        points.push(current);
+        windows[index] = analytics::analyze(kind, &points, utc, None, stale_after, maximum_gap);
+    }
+    Ok(Some(AnalyticsSnapshot {
+        observed_at: observed.monotonic,
+        utc,
+        windows,
+    }))
+}
+
+pub(crate) fn path(
+    config: Option<&Path>,
+    local_app_data: Option<&Path>,
+    portable: bool,
+) -> Option<PathBuf> {
+    if portable {
+        config.map(|path| path.with_file_name("history.sqlite3"))
+    } else {
+        Some(
+            local_app_data?
+                .join("CodexUsageMonitor")
+                .join("history.sqlite3"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn disabled_history_preserves_existing_rows_and_can_be_cleared() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        let mut db = Store::open(&path).unwrap();
+        let snapshot = UsageSnapshot {
+            short: Some(crate::domain::usage::LimitWindow {
+                remaining: crate::domain::usage::RemainingPercent::new(50.0).unwrap(),
+                reset_at_utc: Some(UNIX_EPOCH + Duration::from_secs(200)),
+            }),
+            long: None,
+            observed_at_utc: UNIX_EPOCH + Duration::from_secs(100),
+            source: "synthetic",
+            account_scope: None,
+        };
+        db.record(&snapshot, "scope", None, 300, [true; 2]).unwrap();
+        drop(db);
+        let config = HistoryConfig {
+            enabled: false,
+            ..HistoryConfig::default()
+        };
+        let count = || {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT count(*) FROM usage_samples", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let history = History::start(Some(path.clone()), config, false, || {}).unwrap();
+        assert!(history.capture.generation().is_none());
+        assert_eq!(count(), 1);
+        history.clear();
+        drop(history);
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn database_location_follows_the_actual_portable_mode() {
+        let config = Path::new("portable").join("settings.toml");
+        let profile = Path::new("profile");
+        assert_eq!(
+            path(Some(&config), Some(profile), true),
+            Some(Path::new("portable").join("history.sqlite3"))
+        );
+        assert_eq!(
+            path(Some(&config), Some(profile), false),
+            Some(profile.join("CodexUsageMonitor").join("history.sqlite3"))
+        );
+        assert!(path(None, Some(profile), true).is_none());
+    }
+}

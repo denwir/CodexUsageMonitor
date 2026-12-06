@@ -18,3 +18,30 @@ critical_percent = 15
 autostart = false
 notifications = false
 portable = false
+
+[history]
+enabled = true
+retention_days = 30
+checkpoint_seconds = 300
+
+[analytics]
+forecast_enabled = true
+pace_enabled = true
+mini_charts_enabled = true
+
+[smart_monitor]
+popup_mode = "expanded"
+
+[notifications.smart]
+forecast_risk = true
+limit_exhausted = true
+limit_reset = true
+high_usage_pace = false
+usage_spike = false
+connection_lost = false
+connection_restored = false
+
+[notifications.quiet_hours]
+enabled = false
+start = "23:00"
+end = "08:00"

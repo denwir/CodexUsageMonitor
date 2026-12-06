@@ -21,7 +21,7 @@ use windows::{
 };
 
 use crate::{
-    config::{Mode, UiConfig, WidgetPosition},
+    config::{DoNotDisturb, Mode, PopupMode, UiConfig, WidgetPosition},
     ui::{ContextMenu, MenuColors, Palette, Tokens, px},
 };
 
@@ -35,6 +35,13 @@ const CLASS: windows::core::PCWSTR = w!("CodexUsageMonitor.ContextMenuOwner");
 const ICON_FACES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
 pub(in crate::platform) const TOGGLE_WIDGET: usize = 1100;
 const FIRST_POSITION: usize = 1101;
+const COMPACT: usize = 1106;
+const EXPANDED: usize = 1107;
+const DND_OFF: usize = 1108;
+const DND_HOUR: usize = 1109;
+const DND_FOUR_HOURS: usize = 1110;
+const DND_TOMORROW: usize = 1111;
+const DND_MANUAL: usize = 1112;
 const POSITIONS: [(Option<WidgetPosition>, &str, &str); 5] = [
     (None, "Автоматически", "Automatic"),
     (Some(WidgetPosition::Left), "Слева", "Left"),
@@ -73,6 +80,25 @@ pub(in crate::platform) fn widget_selection(ui: &mut UiConfig, id: usize) -> boo
     }
 }
 
+pub(in crate::platform) fn popup_selection(id: usize) -> Option<PopupMode> {
+    match id {
+        COMPACT => Some(PopupMode::Compact),
+        EXPANDED => Some(PopupMode::Expanded),
+        _ => None,
+    }
+}
+
+pub(in crate::platform) fn dnd_selection(id: usize, utc: u64, date: u32) -> Option<DoNotDisturb> {
+    match id {
+        DND_OFF => Some(DoNotDisturb::Off),
+        DND_HOUR => Some(DoNotDisturb::OneHour(utc.saturating_add(3600))),
+        DND_FOUR_HOURS => Some(DoNotDisturb::FourHours(utc.saturating_add(14_400))),
+        DND_TOMORROW if date != 0 => Some(DoNotDisturb::UntilTomorrow(date)),
+        DND_MANUAL => Some(DoNotDisturb::Manual),
+        _ => None,
+    }
+}
+
 pub(in crate::platform) fn register(module: HINSTANCE) -> Result<()> {
     // SAFETY: USER32 copies the class record and calls its procedure on the owning UI thread.
     unsafe {
@@ -106,6 +132,8 @@ pub(in crate::platform) struct Context<'a> {
     pub tokens: &'a Tokens,
     pub palette: Palette,
     pub ui: &'a UiConfig,
+    pub popup_mode: PopupMode,
+    pub dnd: DoNotDisturb,
     pub can_save: bool,
     pub saving: bool,
 }
@@ -287,6 +315,8 @@ impl NativeMenu {
             });
             let root = Menu(CreatePopupMenu()?);
             let widget = Menu(CreatePopupMenu()?);
+            let smart = Menu(CreatePopupMenu()?);
+            let dnd = Menu(CreatePopupMenu()?);
             let help = Menu(CreatePopupMenu()?);
             let enabled = if ctx.can_save {
                 MFS_ENABLED
@@ -345,6 +375,79 @@ impl NativeMenu {
                 MFS_ENABLED,
                 false,
                 Some(widget),
+            )?;
+            add(
+                &smart,
+                COMPACT,
+                tr("Компактная панель", "Compact panel"),
+                0,
+                enabled | checked(ctx.popup_mode == PopupMode::Compact),
+                true,
+                None,
+            )?;
+            add(
+                &smart,
+                EXPANDED,
+                tr("Расширенная панель", "Expanded panel"),
+                0,
+                enabled | checked(ctx.popup_mode == PopupMode::Expanded),
+                true,
+                None,
+            )?;
+            add(
+                &root,
+                0,
+                "Smart Monitor",
+                0xe9d9,
+                MFS_ENABLED,
+                false,
+                Some(smart),
+            )?;
+            for (id, ru, en, selected) in [
+                (DND_OFF, "Выключено", "Off", ctx.dnd == DoNotDisturb::Off),
+                (
+                    DND_HOUR,
+                    "На 1 час",
+                    "For 1 hour",
+                    matches!(ctx.dnd, DoNotDisturb::OneHour(_)),
+                ),
+                (
+                    DND_FOUR_HOURS,
+                    "На 4 часа",
+                    "For 4 hours",
+                    matches!(ctx.dnd, DoNotDisturb::FourHours(_)),
+                ),
+                (
+                    DND_TOMORROW,
+                    "До завтра",
+                    "Until tomorrow",
+                    matches!(ctx.dnd, DoNotDisturb::UntilTomorrow(_)),
+                ),
+                (
+                    DND_MANUAL,
+                    "До ручного включения",
+                    "Until turned off",
+                    ctx.dnd == DoNotDisturb::Manual,
+                ),
+            ] {
+                add(
+                    &dnd,
+                    id,
+                    tr(ru, en),
+                    0,
+                    enabled | checked(selected),
+                    true,
+                    None,
+                )?;
+            }
+            add(
+                &root,
+                0,
+                tr("Не беспокоить", "Do not disturb"),
+                0xe7ed,
+                MFS_ENABLED,
+                false,
+                Some(dnd),
             )?;
             add(
                 &root,
@@ -765,6 +868,8 @@ mod tests {
                 tokens: &tokens,
                 palette: tokens.themes.dark,
                 ui: &UiConfig::default(),
+                popup_mode: PopupMode::Expanded,
+                dnd: DoNotDisturb::Off,
                 can_save: true,
                 saving: false,
             })
@@ -810,7 +915,15 @@ mod tests {
             };
             GetMenuItemInfoW(widget, TOGGLE_WIDGET as u32, false, &mut check).unwrap();
             assert_eq!(check.fState.0 & MFS_CHECKED.0, MFS_CHECKED.0);
-            assert_eq!(GetMenuItemCount(Some(GetSubMenu(menu.root.0, 5))), 2);
+            let smart = GetSubMenu(menu.root.0, 4);
+            assert_eq!(GetMenuItemCount(Some(smart)), 2);
+            GetMenuItemInfoW(smart, EXPANDED as u32, false, &mut check).unwrap();
+            assert_eq!(check.fState.0 & MFS_CHECKED.0, MFS_CHECKED.0);
+            let dnd = GetSubMenu(menu.root.0, 5);
+            assert_eq!(GetMenuItemCount(Some(dnd)), 5);
+            GetMenuItemInfoW(dnd, DND_OFF as u32, false, &mut check).unwrap();
+            assert_eq!(check.fState.0 & MFS_CHECKED.0, MFS_CHECKED.0);
+            assert_eq!(GetMenuItemCount(Some(GetSubMenu(menu.root.0, 7))), 2);
             TRACKED_MENU.set(menu.root.0);
             let hwnd = menu.owner.0;
             assert_ne!(SetTimer(Some(hwnd), 1, 140, Some(outside_click)), 0);
