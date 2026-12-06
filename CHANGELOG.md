@@ -7,3 +7,13 @@
 - Расширенная панель 380×520 DIP со ступенчатыми графиками 5H/7D и компактный режим 340×332 DIP.
 - Уведомления об исчерпании, сбросе, риске, высоком темпе, всплесках и связи. Индивидуальные переключатели, тихие часы и «Не беспокоить» в контекстном меню.
 - Сохранена совместимость со старым TOML. Для истории нужны подтверждённые идентификаторы области в ответах CLI. CLI 0.174.0 не подтверждает начало окна, необходимое для Usage Pace.
+
+## [0.2.1] - Unreleased
+
+- Synchronize package and lockfile version for the next release.
+- Harden CI/CD with immutable action references, pinned Rust and early release version validation.
+- Improve security reporting and dependency update grouping.
+
+## [0.2.0]
+
+- Previously published release; automated packaging failed because the tag and manifest versions differed. Binary provenance has not been independently verified. Existing tag and assets are unchanged.
