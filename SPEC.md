@@ -11,7 +11,11 @@ Always-visible remaining Codex limits without opening Codex Desktop. Single user
 - F07: distinguish loading, refreshing, online, stale, offline, unauthorized, unsupported; stale after 300 seconds, cache expires after 24 hours (proposed defaults). Retain stale values in gray, never represent missing data as zero. Refreshing retains prior values.
 - F08: Windows starts the monitor when launched without arguments. It runs once per user/session. Second launch activates the existing instance. Exit stops the owned child process, removes the tray icon and releases resources.
 - F09: portable EXE; configuration beside EXE when explicitly portable and writable, otherwise LocalAppData/CodexUsageMonitor. Atomic writes, no credentials. Corrupt config falls back with diagnostic. Cache stores only normalized limits and timestamps; never mix accounts.
+- F10: record live confirmed observations in local SQLite by account and workspace scope. Keep 7, 30 or 90 days. Support disabling collection and clearing history explicitly.
+- F11: calculate per-window forecast, confidence, burn rate and remaining budget from fresh samples. Usage Pace requires a confirmed window start and duration.
+- F12: render a 380×520 DIP Smart Monitor popup with 1h and 24h step charts, confirmed reset markers and gaps. Offer a 340×332 DIP compact layout and automatic compact fallback.
+- F13: send configurable threshold, exhaustion, reset, forecast, pace, spike and connection notifications. Persist deduplication and support local quiet hours and do-not-disturb settings.
 ## Nonfunctional goals
 UI working set <=20 MiB excluding provider; total process tree measured separately. Idle CPU <=0.1% averaged over 5 minutes on reference PC; UI ready <=500 ms excluding network; EXE <=5 MiB stretch target. No busy polling or repaint when unchanged. Record hardware, build, DPI, measurement method. Targets may be revised after M0 evidence.
 ## Out of scope
-Account switching, historical analytics, remote telemetry, billing management, Explorer injection, Windows 10 support. No redistribution of Codex CLI in MVP.
+Account switching from the monitor, remote telemetry, billing management, Explorer injection and Windows 10 support. No redistribution of Codex CLI.

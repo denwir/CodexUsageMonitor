@@ -27,6 +27,10 @@ impl RemainingPercent {
     pub fn fraction(self) -> f64 {
         self.0 / 100.0
     }
+
+    pub fn percent(self) -> f64 {
+        self.0
+    }
 }
 
 impl fmt::Display for RemainingPercent {
@@ -72,6 +76,14 @@ impl Thresholds {
             Some(RemainingPercent(value)) if value <= f64::from(self.warning) => LimitBand::Warning,
             Some(_) => LimitBand::Healthy,
         }
+    }
+
+    pub fn warning(self) -> f64 {
+        f64::from(self.warning)
+    }
+
+    pub fn critical(self) -> f64 {
+        f64::from(self.critical)
     }
 }
 

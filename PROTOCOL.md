@@ -6,3 +6,7 @@ Implement JSON-RPC framing exactly as verified (newline JSON only if documented)
 M0 gate: successful authenticated read, verified mapping and reset semantics, measured child memory, documented behavior when desktop is closed. If unavailable, continue only mock UI work after reporting blocker; never present mock values as live.
 
 The owner authorized live values in the local Windows GUI on 4 December 2026 after successful authenticated reads. The Desktop-closed scenario and visual comparison with Codex remain in the release acceptance matrix. The GUI uses the validated provider state, including unknown values when no reading is available.
+
+## Smart Monitor history
+
+The existing `account/read` and `account/rateLimits/read` calls supply the history inputs. The provider accepts a persistent scope when the selected `workspaceRouting.chatgptAccountId` and the rate-limit response `accountId` match and the account has an identified user. It derives a local HMAC from that pair using an installation-specific key. Only the derived scope and normalized window observations reach SQLite. The scope was verified on the installed CLI 0.174.0. Older or incomplete replies can still display valid limits, with history available once the required scope fields are present.

@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Monitor · макет M7.0</title>
+<style>
+  :root { font: 13px "Segoe UI Variable", "Segoe UI", sans-serif; color-scheme: dark light; }
+  body { margin: 24px; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 16px; font-weight: 600; }
+  h2 { font-size: 13px; font-weight: 600; }
+  button { font: inherit; }
+  main { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 24px; }
+  .preview { margin: 0 0 12px; }
+  .popup {
+    --window: #202020; --card: #2B2B2B; --control: #303030; --border: #404040;
+    --text: #F5F5F5; --secondary: #A6A6A6; --track: #454545;
+    --healthy: #54C78B; --warning: #F5C451; --critical: #FF6B6B; --accent: #60CDFF;
+    box-sizing: border-box; width: 380px; height: 520px; max-width: 100%;
+    display: flex; flex-direction: column; gap: 12px;
+    padding: 16px; border: 1px solid var(--border); border-radius: 12px;
+    background: var(--window); color: var(--text);
+  }
+  .compact {
+    --window: #F3F3F3; --card: #FFFFFF; --control: #E9E9E9; --border: #DDDDDD;
+    --text: #1B1B1B; --secondary: #616161; --track: #DFDFDF;
+    --healthy: #16834B; --warning: #946200; --critical: #C42B1C; --accent: #0067C0;
+    width: 340px; height: 332px;
+  }
+  @media (forced-colors: active) {
+    .popup, .compact {
+      --window: Canvas; --card: Canvas; --control: ButtonFace; --border: CanvasText;
+      --text: CanvasText; --secondary: CanvasText; --track: GrayText;
+      --healthy: CanvasText; --warning: CanvasText; --critical: CanvasText; --accent: Highlight;
+    }
+  }
+  header, footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  header button, footer button {
+    width: 30px; height: 28px; color: var(--text); font-size: 16px;
+    background: var(--control); border: 1px solid var(--border); border-radius: 6px;
+  }
+  footer { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--border); }
+  small, .muted, footer { font-size: 11px; color: var(--secondary); }
+  .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .card, .budget { padding: 12px; border-radius: 8px; background: var(--card); }
+  .card { text-align: center; }
+  .ring {
+    display: grid; place-content: center; position: relative; width: 104px; height: 104px;
+    margin: 8px auto 10px;
+  }
+  .ring svg { position: absolute; inset: 0; width: 100%; }
+  .ring strong { font-size: 30px; line-height: 34px; font-weight: 600; }
+  .countdown { font-size: 16px; }
+  .analytics { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+  .analytics p + p { margin-top: 3px; }
+  .forecast { font-weight: 600; }
+  .critical { color: var(--critical); }
+  .healthy { color: var(--healthy); }
+  .warning { color: var(--warning); }
+  .chart { margin: 8px 0 0; font-size: 11px; color: var(--secondary); }
+  .chart svg { display: block; width: 100%; height: 44px; margin-bottom: 4px; }
+  .budget h2 { margin-bottom: 4px; }
+  .budget p + p { margin-top: 3px; }
+  .expanded { line-height: 1.15; gap: 10px; }
+  .expanded .card, .expanded .budget { padding: 8px; }
+  .expanded .ring { margin: 4px auto; }
+  .expanded .analytics { margin-top: 6px; padding-top: 5px; }
+  .expanded .forecast { min-height: 30px; }
+  .expanded .chart { margin-top: 6px; }
+  .expanded footer { padding-top: 6px; }
+</style>
+<main>
+  <section aria-labelledby="expanded">
+    <h2 class="preview" id="expanded">Расширенная панель · 380 × 520 DIP</h2>
+    <article class="popup expanded">
+      <header><h1>Codex Usage</h1><button aria-label="Настройки">⚙</button></header>
+      <div class="cards">
+        <section class="card">
+          <h2>5-часовой лимит</h2>
+          <div class="ring">
+            <svg viewBox="0 0 104 104" aria-hidden="true">
+              <circle cx="52" cy="52" r="48.5" fill="none" stroke="var(--track)" stroke-width="7"/>
+              <circle cx="52" cy="52" r="48.5" fill="none" stroke="var(--healthy)" stroke-width="7"
+                pathLength="100" stroke-dasharray="48 100" stroke-linecap="round" transform="rotate(-90 52 52)"/>
+            </svg>
+            <strong>48%</strong><small>осталось</small>
+          </div>
+          <p class="muted">До сброса</p><p class="countdown">3 ч 15 мин</p>
+          <p class="muted">Сегодня, 17:45</p>
+          <div class="analytics">
+            <p class="forecast critical">Может закончиться<br>через 2 ч 24 мин</p>
+            <p class="muted">Расход 20 п.п./ч<br>Темп 1,49×</p>
+            <figure class="chart">
+              <svg viewBox="0 0 140 44" preserveAspectRatio="none" role="img"
+                aria-label="Остаток от 0 до 100 процентов за последний час. Разрыв наблюдений в начале.">
+                <path d="M1 1H139 M1 43H139" fill="none" stroke="var(--border)"/>
+                <path d="M1 13H14V14H25 M38 16H52V17H71V18H103V21H124V23H139"
+                  fill="none" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke"/>
+              </svg>
+              <figcaption>1 ч · −19 п.п.</figcaption>
+            </figure>
+          </div>
+        </section>
+        <section class="card">
+          <h2>Недельный лимит</h2>
+          <div class="ring">
+            <svg viewBox="0 0 104 104" aria-hidden="true">
+              <circle cx="52" cy="52" r="48.5" fill="none" stroke="var(--track)" stroke-width="7"/>
+              <circle cx="52" cy="52" r="48.5" fill="none" stroke="var(--healthy)" stroke-width="7"
+                pathLength="100" stroke-dasharray="64 100" stroke-linecap="round" transform="rotate(-90 52 52)"/>
+            </svg>
+            <strong>64%</strong><small>осталось</small>
+          </div>
+          <p class="muted">До сброса</p><p class="countdown">4 д 5 ч</p>
+          <p class="muted">10 дек., 19:30</p>
+          <div class="analytics">
+            <p class="forecast healthy">Хватит до сброса</p>
+            <p class="muted">Расход 0,4 п.п./ч<br>Темп 0,90×</p>
+            <figure class="chart">
+              <svg viewBox="0 0 140 44" preserveAspectRatio="none" role="img"
+                aria-label="Остаток от 0 до 100 процентов за последние сутки.">
+                <path d="M1 1H139 M1 43H139" fill="none" stroke="var(--border)"/>
+                <path d="M1 12H20V13H53V14H71V15H104V16H139"
+                  fill="none" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke"/>
+              </svg>
+              <figcaption>24 ч · −10 п.п.</figcaption>
+            </figure>
+          </div>
+        </section>
+      </div>
+      <section class="budget">
+        <h2>Недельный бюджет</h2>
+        <p>Прошло 40% окна · Использовано 36%</p>
+        <p class="healthy">Сбалансированный расход · 15,2 п.п./сутки</p>
+      </section>
+      <footer><span><span class="healthy">●</span> Онлайн · обновлено 15 сек. назад</span>
+        <button aria-label="Обновить лимиты">↻</button></footer>
+    </article>
+  </section>
+  <section aria-labelledby="compact">
+    <h2 class="preview" id="compact">Компактная панель · 340 × 332 DIP</h2>
+    <article class="popup compact">
+      <header><h1>Codex Usage</h1><button aria-label="Настройки">⚙</button></header>
+      <div class="cards">
+        <section class="card">
+          <h2>5-часовой лимит</h2>
+          <div class="ring">
+            <svg viewBox="0 0 104 104" aria-hidden="true">
+              <circle cx="52" cy="52" r="48.5" fill="none" stroke="var(--track)" stroke-width="7"/>
+              <circle cx="52" cy="52" r="48.5" fill="none" stroke="var(--healthy)" stroke-width="7"
+                pathLength="100" stroke-dasharray="48 100" stroke-linecap="round" transform="rotate(-90 52 52)"/>
+            </svg>
+            <strong>48%</strong><small>осталось</small>
+          </div>
+          <p class="muted">До сброса</p><p class="countdown">3 ч 15 мин</p>
+          <p class="muted">Сегодня, 17:45</p>
+        </section>
+        <section class="card">
+          <h2>Недельный лимит</h2>
+          <div class="ring">
+            <svg viewBox="0 0 104 104" aria-hidden="true">
+              <circle cx="52" cy="52" r="48.5" fill="none" stroke="var(--track)" stroke-width="7"/>
+              <circle cx="52" cy="52" r="48.5" fill="none" stroke="var(--healthy)" stroke-width="7"
+                pathLength="100" stroke-dasharray="64 100" stroke-linecap="round" transform="rotate(-90 52 52)"/>
+            </svg>
+            <strong>64%</strong><small>осталось</small>
+          </div>
+          <p class="muted">До сброса</p><p class="countdown">4 д 5 ч</p>
+          <p class="muted">10 дек., 19:30</p>
+        </section>
+      </div>
+      <footer><span><span class="healthy">●</span> Онлайн · обновлено 15 сек. назад</span>
+        <button aria-label="Обновить лимиты">↻</button></footer>
+    </article>
+  </section>
+</main>
+<p class="muted" style="margin-top: 12px">Макет использует демонстрационные значения.</p>
+</html>

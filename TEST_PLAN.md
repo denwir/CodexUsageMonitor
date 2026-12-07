@@ -5,6 +5,9 @@
 - JSON-RPC fixtures: unknown fields, error, notification, out-of-order ID, malformed line, timeout, EOF, cancellation; reconnect and one in-flight request.
 - Config invalid/missing/read-only, atomic persistence, no credentials; cache account mismatch; notification deduplication.
 - Geometry tests 96/120/144/192 DPI, negative monitor origin, no space, popup clamping, fractional pixel rounding.
+- Smart Monitor history migrations and restart, lock contention, corruption, account/workspace separation, retention, no duplicates, disabled collection and portable path.
+- Forecast and Pace on deterministic series, including rate acceleration, gaps, resets, stale data and confirmed versus unavailable window boundaries.
+- Chart extrema and gaps after thinning, compact fallback at high DPI, notification restart deduplication, two forecast confirmations, cooldown, connection recovery and quiet hours crossing midnight.
 ## Manual Windows matrix
 - Windows 11 current installed build and at least one other supported build if available; record exact builds. Test 100/125/150/200% DPI, mixed monitors, light/dark/high contrast.
 - Center and left taskbar alignment, many apps, search/task view, tray expansion, autohide, fullscreen, Explorer restart, sleep/resume, display disconnect. Detect occupied bounds, verify the overlay hides on collision, and verify pointer input still reaches the taskbar during reflow.

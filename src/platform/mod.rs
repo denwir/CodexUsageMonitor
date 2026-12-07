@@ -2,6 +2,7 @@ mod autostart;
 mod live;
 mod menu;
 mod mouse_menu;
+mod notifications;
 mod popup;
 mod settings;
 mod taskbar;
@@ -43,13 +44,15 @@ use windows::{
 };
 
 use crate::{
-    config::{Config, Locale, Mode, ProviderConfig, Theme},
+    analytics::Forecast,
+    config::{Config, Locale, Mode, PopupMode, ProviderConfig, Theme},
     domain::{
         clock::{Clock, SystemClock},
-        notifications::{Crossings, Level},
+        notifications::{Crossings, SmartAlerts},
         state::{Connection, Freshness, UsageView},
         usage::{LimitBand, RemainingPercent, Thresholds, WindowKind},
     },
+    history::{self, History},
     provider::app_server::{ProviderError, ProviderUpdate},
     ui::{Palette, Rect, Rgb, Tokens, icon_pixels, place_popup, px},
 };
@@ -73,6 +76,8 @@ const WIDGET_CONTEXT_MENU: u32 = WM_APP + 8;
 const SURFACE_ACTION: u32 = WM_APP + 9;
 const SHOW_CONTEXT_MENU: u32 = WM_APP + 10;
 const TRAY_UNAVAILABLE: u32 = WM_APP + 11;
+const CLEAR_HISTORY: u32 = WM_APP + 12;
+const HISTORY_CHANGED: u32 = WM_APP + 13;
 const TRAY_WARNING_ATTEMPTS: u8 = 10;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY; // ShellAPI.h macro
 const OPEN: usize = 1001;
@@ -144,7 +149,7 @@ pub fn detach_console() {
     }
 }
 
-pub fn run_tray(config: Config, config_path: Option<PathBuf>) -> Result<()> {
+pub fn run_tray(config: Config, config_path: Option<PathBuf>, portable: bool) -> Result<()> {
     let tokens = Tokens::load().map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     // SAFETY: Startup creates Win32/COM resources on the message-loop thread, and RAII
     // wrappers drop them before the apartment and process exit.
@@ -226,6 +231,25 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         if created == 0 {
             return Err(Error::from_thread());
         }
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let owner = hwnd.0 as isize;
+        let history = History::start(
+            history::path(config_path.as_deref(), local_app_data.as_deref(), portable),
+            config.history,
+            config.general.notifications,
+            move || {
+                // The worker is joined before the owning HWND is destroyed.
+                let _ = PostMessageW(
+                    Some(HWND(owner as *mut _)),
+                    HISTORY_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            },
+        )
+        .ok();
         let app = RefCell::new(App {
             hwnd,
             settings,
@@ -240,14 +264,20 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             created,
             tray: Tray::new(hwnd, CALLBACK),
             tray_retry: Some(TRAY_WARNING_ATTEMPTS),
-            live: Live::start(hwnd, config.provider.clone())
-                .map_err(|error| Error::new(E_FAIL, error.to_string()))?,
+            live: Live::start(
+                hwnd,
+                config.provider.clone(),
+                history.as_ref().map(|history| history.capture.clone()),
+            )
+            .map_err(|error| Error::new(E_FAIL, error.to_string()))?,
+            history,
             update: ProviderUpdate::default(),
             provider_revision: 0,
             freshness: Freshness::Missing,
             requested_resets: [None; 2],
             dpi: GetDpiForWindow(hwnd).max(96),
             showing: false,
+            expanded: false,
             hover: Hover::Idle,
             popup_anchor: None,
             settings_placement: settings::Placement::load(config_path.as_deref()),
@@ -258,6 +288,8 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             mouse_menu: mouse_menu::MouseMenu::install(),
             pending: None,
             crossings: Crossings::default(),
+            smart_alerts: SmartAlerts::default(),
+            notification_scope: None,
             overlay: None,
         });
         if SetTimer(Some(hwnd), AGE_TIMER, 1000, None) == 0 {
@@ -444,12 +476,14 @@ struct App {
     tray: Tray,
     tray_retry: Option<u8>,
     live: Live,
+    history: Option<History>,
     update: ProviderUpdate,
     provider_revision: u64,
     freshness: Freshness,
     requested_resets: [Option<SystemTime>; 2],
     dpi: u32,
     showing: bool,
+    expanded: bool,
     hover: Hover,
     popup_anchor: Option<Rect>,
     config_path: Option<PathBuf>,
@@ -460,6 +494,8 @@ struct App {
     settings_placement: settings::Placement,
     pending: Option<thread::JoinHandle<std::result::Result<Config, String>>>,
     crossings: Crossings,
+    smart_alerts: SmartAlerts,
+    notification_scope: Option<String>,
     overlay: Option<Overlay>,
 }
 
@@ -499,6 +535,15 @@ impl App {
                 WM_ACTIVATE if wparam.0 & 0xFFFF == WA_INACTIVE as usize => self.hide(),
                 WM_CLOSE => self.hide(),
                 USAGE_CHANGED => self.sync_usage(),
+                CLEAR_HISTORY => self.clear_history(),
+                HISTORY_CHANGED => {
+                    self.observe_smart_analytics();
+                    self.show_reserved_notifications();
+                    if let Some(dialog) = &self.dialog {
+                        dialog.set_history_message(self.history_label().unwrap_or(""));
+                    }
+                    self.invalidate();
+                }
                 WM_TIMER if wparam.0 == AGE_TIMER => {
                     if self.tray_retry.is_some() {
                         self.try_register_tray();
@@ -659,39 +704,11 @@ impl App {
         if let Some(next) = next {
             if next.account_epoch != self.update.account_epoch {
                 self.crossings = Crossings::default();
+                self.smart_alerts.forget_usage();
                 self.requested_resets = [None; 2];
             }
             self.update = next;
-            if self.update.state.connection() == Connection::Online
-                && let Some(snapshot) = usage_view(
-                    &self.update,
-                    &self.config.provider,
-                    SystemClock.now().monotonic,
-                )
-                .snapshot
-            {
-                for alert in self
-                    .crossings
-                    .observe(snapshot, self.thresholds, self.config.general.notifications)
-                    .into_iter()
-                    .flatten()
-                {
-                    let window = match alert.kind {
-                        WindowKind::FiveHours => "5H",
-                        WindowKind::SevenDays => "7D",
-                    };
-                    let level = match alert.level {
-                        Level::Warning => local(&self.locale, "Предупреждение", "Warning"),
-                        Level::Critical => {
-                            local(&self.locale, "Критический остаток", "Critical remaining")
-                        }
-                    };
-                    self.tray.notify(
-                        "Codex Usage",
-                        &format!("{level} · {window} {}", alert.remaining),
-                    );
-                }
-            }
+            self.observe_limit_notifications();
         }
         self.freshness = usage_view(
             &self.update,
@@ -699,6 +716,8 @@ impl App {
             SystemClock.now().monotonic,
         )
         .freshness;
+        self.observe_connection_notifications();
+        self.observe_smart_analytics();
         if previous
             != (
                 self.remaining(),
@@ -831,11 +850,21 @@ impl App {
                 let _ = self.update_tray(false);
             }
             let popup = &self.tokens.popup;
+            let work = as_rect(info.rcWork);
+            let expanded = self.config.smart_monitor.popup_mode == PopupMode::Expanded
+                && popup.expanded_fits(work, dpi);
+            if self.expanded != expanded
+                && let Some(renderer) = &mut self.renderer
+            {
+                renderer.reset_surface();
+            }
+            self.expanded = expanded;
+            let (width, height) = popup.size(expanded);
             let bounds = place_popup(
                 as_rect(anchor),
-                as_rect(info.rcWork),
-                px(popup.width, dpi),
-                px(popup.height, dpi),
+                work,
+                px(width, dpi),
+                px(height, dpi),
                 px(8, dpi),
             );
             let (width, height) = (bounds.width(), bounds.height());
@@ -853,8 +882,11 @@ impl App {
             if !region.is_invalid() && SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             }
-            for (button, x, y, size) in [(self.settings, 292, 20, 32), (self.refresh, 296, 288, 28)]
-            {
+            let (width, height) = popup.size(expanded);
+            for (button, x, y, size) in [
+                (self.settings, width - 48, 20, 32),
+                (self.refresh, width - 44, height - 44, 28),
+            ] {
                 let (left, top) = (px(x, dpi), px(y, dpi));
                 SetWindowPos(
                     button,
@@ -920,12 +952,15 @@ impl App {
             None => Theme::System,
         };
         let palette = select_palette(&self.tokens, &menu_theme, self.system_ui.as_ref());
+        let (utc, date, _) = notifications::time_fields(SystemClock.now().utc);
         let menu = menu::native::NativeMenu::new(menu::native::Context {
             owner: self.hwnd,
             point,
             tokens: &self.tokens,
             palette,
             ui: &self.config.ui,
+            popup_mode: self.config.smart_monitor.popup_mode,
+            dnd: self.config.notifications.dnd.effective(utc, date),
             can_save: self.pending.is_none() && self.dialog.is_none() && self.config_path.is_some(),
             saving: self.pending.is_some(),
         });
@@ -1032,7 +1067,10 @@ impl App {
                         &self.tokens,
                         self.palette,
                     ) {
-                        Ok(dialog) => self.dialog = Some(dialog),
+                        Ok(dialog) => {
+                            dialog.set_history_message(self.history_label().unwrap_or(""));
+                            self.dialog = Some(dialog);
+                        }
                         Err(error) => self.settings_error(&error.to_string()),
                     }
                 }
@@ -1045,7 +1083,18 @@ impl App {
                 && self.config_path.is_some() =>
             {
                 let mut next = self.config.clone();
-                if menu::native::widget_selection(&mut next.ui, command) {
+                let (utc, date, _) = notifications::time_fields(SystemClock.now().utc);
+                if let Some(mode) = menu::native::popup_selection(command) {
+                    if next.smart_monitor.popup_mode != mode {
+                        next.smart_monitor.popup_mode = mode;
+                        self.queue_save(next);
+                    }
+                } else if let Some(dnd) = menu::native::dnd_selection(command, utc, date) {
+                    if next.notifications.dnd != dnd {
+                        next.notifications.dnd = dnd;
+                        self.queue_save(next);
+                    }
+                } else if menu::native::widget_selection(&mut next.ui, command) {
                     self.queue_save(next);
                 }
             }
@@ -1262,7 +1311,14 @@ impl App {
             self.update = ProviderUpdate::default();
             self.freshness = Freshness::Missing;
             self.crossings = Crossings::default();
+            self.smart_alerts.forget_usage();
             self.requested_resets = [None; 2];
+        }
+        if (self.config.history != config.history
+            || self.config.general.notifications != config.general.notifications)
+            && let Some(history) = &self.history
+        {
+            history.configure(config.history, config.general.notifications);
         }
         self.theme = config.ui.theme;
         self.locale = config.ui.locale;
@@ -1270,6 +1326,9 @@ impl App {
         self.palette = select_palette(&self.tokens, &self.theme, self.system_ui.as_ref());
         self.close_settings();
         self.configure_widget();
+        if self.showing {
+            let _ = self.position();
+        }
         self.update_title();
         let _ = self.update_tray(false);
         self.invalidate();
@@ -1306,7 +1365,92 @@ impl App {
         }
     }
 
+    fn clear_history(&self) {
+        let Some(dialog) = &self.dialog else { return };
+        let Some(history) = &self.history else {
+            self.settings_error(local(
+                &self.locale,
+                "История недоступна.",
+                "History is unavailable.",
+            ));
+            return;
+        };
+        let title = wide(local(&self.locale, "История лимитов", "Usage history"));
+        let message = wide(local(
+            &self.locale,
+            "Удалить все сохранённые наблюдения? Это действие нельзя отменить.",
+            "Delete all saved observations? This cannot be undone.",
+        ));
+        // SAFETY: The dialog and text remain live during the modal confirmation.
+        let confirmed = unsafe {
+            MessageBoxW(
+                Some(dialog.hwnd()),
+                PCWSTR(message.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+            ) == IDYES
+        };
+        if confirmed {
+            history.clear();
+        }
+    }
+
+    fn history_label(&self) -> Option<&'static str> {
+        let status = self.history.as_ref().map(History::status);
+        match status {
+            Some(history::Status::Unavailable) => Some(local(
+                &self.locale,
+                "История недоступна",
+                "History unavailable",
+            )),
+            Some(history::Status::Cleared) => {
+                Some(local(&self.locale, "История очищена", "History cleared"))
+            }
+            Some(history::Status::Ready)
+                if self.current_analytics().is_some_and(|snapshot| {
+                    snapshot
+                        .windows
+                        .iter()
+                        .any(|window| window.forecast == Forecast::Collecting)
+                }) =>
+            {
+                Some(local(&self.locale, "Сбор статистики", "Collecting history"))
+            }
+            None if self.config.history.enabled => Some(local(
+                &self.locale,
+                "История недоступна",
+                "History unavailable",
+            )),
+            _ => None,
+        }
+    }
+
+    fn current_analytics(&self) -> Option<std::sync::Arc<history::AnalyticsSnapshot>> {
+        if !self.config.history.enabled
+            || self.freshness != Freshness::Fresh
+            || !matches!(
+                self.update.state.connection(),
+                Connection::Online | Connection::Refreshing
+            )
+        {
+            return None;
+        }
+        let snapshot = self
+            .history
+            .as_ref()?
+            .analytics(self.update.confirmed_at?)?;
+        let now = SystemClock
+            .now()
+            .utc
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        (i64::try_from(now).ok()? >= snapshot.utc).then_some(snapshot)
+    }
+
     fn paint(&mut self) {
+        let history = self.history_label();
+        let analytics = self.expanded.then(|| self.current_analytics()).flatten();
         // SAFETY: Pair every BeginPaint with EndPaint; rendering uses this thread's window.
         unsafe {
             let mut paint = PAINTSTRUCT::default();
@@ -1334,6 +1478,10 @@ impl App {
                         self.update.error,
                     ),
                     plan: self.update.plan,
+                    history,
+                    expanded: self.expanded,
+                    analytics: analytics.as_deref(),
+                    analytics_config: self.config.analytics,
                     now: SystemClock.now().utc,
                 };
                 let _ = renderer.paint(
