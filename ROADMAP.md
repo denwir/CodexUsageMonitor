@@ -14,5 +14,13 @@
 | M7.3 | Smart Monitor popup | Expanded and compact layouts, mini-charts, native Windows probes |
 | M7.4 | Smart notifications | Deduplication, cooldown, quiet hours and persisted suppression |
 | M7.5 | v0.3.0 release candidate | Performance comparison, Windows matrix, Rust Security Audit, draft PR |
+| M8.0 | UI Evolution research and design | Approved design and safe taskbar placement model |
+| M8.1 | Theme engine and shared design tokens | Palette and contrast checks |
+| M8.2 | Widget styles and adaptive sizing | All 15 fixed style and size combinations on the reference display |
+| M8.3 | Premium Dashboard 2.0 | Three native layouts and light and dark rendering checks |
+| M8.4 | Settings 2.0 and preview | Draft, Apply, Save, Cancel and isolation of demo data |
+| M8.5 | Monitor topology and placement | Two physical displays with different DPI and secondary taskbar verification |
+| M8.6 | Integration and stabilization | Regression matrix, GDI checks, performance targets and security audit |
+| M8.7 | v0.4.0 release preparation | Version and package integrity, release notes, draft PR, open acceptance items tracked |
 
 At each gate update docs/STATUS.md, run checks, report evidence and request approval before risky changes. M4 is optional if Windows cannot support safe overlay. Do not sacrifice reliable tray mode. No calendar estimates until M0.

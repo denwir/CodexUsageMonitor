@@ -1,6 +1,8 @@
 mod autostart;
 mod live;
 mod menu;
+mod monitor_manager;
+mod monitors;
 mod mouse_menu;
 mod notifications;
 mod popup;
@@ -14,6 +16,7 @@ use std::{
     mem::size_of,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
+    sync::mpsc,
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -45,23 +48,24 @@ use windows::{
 
 use crate::{
     analytics::Forecast,
-    config::{Config, Locale, Mode, PopupMode, ProviderConfig, Theme},
+    config::{Config, DashboardMode, Locale, Mode, MonitorMode, ProviderConfig, Theme, UiConfig},
     domain::{
         clock::{Clock, SystemClock},
         notifications::{Crossings, SmartAlerts},
         state::{Connection, Freshness, UsageView},
-        usage::{LimitBand, RemainingPercent, Thresholds, WindowKind},
+        usage::{LimitBand, RemainingPercent, ResetStatus, Thresholds, WindowKind},
     },
     history::{self, History},
     provider::app_server::{ProviderError, ProviderUpdate},
-    ui::{Palette, Rect, Rgb, Tokens, icon_pixels, place_popup, px},
+    ui::{Palette, Rect, ResolvedTheme, Rgb, Tokens, icon_pixels, place_popup, px},
 };
 
 use self::{
     live::Live,
+    monitor_manager::{Manager, WidgetFrame},
     popup::{Frame, Renderer, local},
     tray::Tray,
-    widget::{Hover, Overlay},
+    widget::Hover,
 };
 
 const CLASS: PCWSTR = w!("CodexUsageMonitor.TrayPopup");
@@ -78,6 +82,7 @@ const SHOW_CONTEXT_MENU: u32 = WM_APP + 10;
 const TRAY_UNAVAILABLE: u32 = WM_APP + 11;
 const CLEAR_HISTORY: u32 = WM_APP + 12;
 const HISTORY_CHANGED: u32 = WM_APP + 13;
+const SAVE_READY: u32 = WM_APP + 14;
 const TRAY_WARNING_ATTEMPTS: u8 = 10;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY; // ShellAPI.h macro
 const OPEN: usize = 1001;
@@ -221,7 +226,7 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>, portable: bool) ->
         let settings = button(SETTINGS, local(&locale, "Настройки", "Settings"))?;
         let refresh = button(REFRESH, local(&locale, "Обновить", "Refresh"))?;
         let system_ui = UISettings::new().ok();
-        let palette = select_palette(&tokens, &config.ui.theme, system_ui.as_ref());
+        let appearance = resolve_theme(&tokens, &config.ui, system_ui.as_ref());
         let thresholds = Thresholds::new(
             config.limits.warning_percent,
             config.limits.critical_percent,
@@ -256,10 +261,9 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>, portable: bool) ->
             refresh,
             renderer: None,
             tokens,
-            palette,
+            appearance,
             thresholds,
             locale,
-            theme: config.ui.theme,
             system_ui,
             created,
             tray: Tray::new(hwnd, CALLBACK),
@@ -277,7 +281,7 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>, portable: bool) ->
             requested_resets: [None; 2],
             dpi: GetDpiForWindow(hwnd).max(96),
             showing: false,
-            expanded: false,
+            dashboard_mode: DashboardMode::Compact,
             hover: Hover::Idle,
             popup_anchor: None,
             settings_placement: settings::Placement::load(config_path.as_deref()),
@@ -287,10 +291,12 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>, portable: bool) ->
             surface: None,
             mouse_menu: mouse_menu::MouseMenu::install(),
             pending: None,
+            close_after_save: false,
             crossings: Crossings::default(),
             smart_alerts: SmartAlerts::default(),
             notification_scope: None,
-            overlay: None,
+            monitors: None,
+            menu_source: None,
         });
         if SetTimer(Some(hwnd), AGE_TIMER, 1000, None) == 0 {
             return Err(Error::from_thread());
@@ -305,7 +311,7 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>, portable: bool) ->
         let _ = KillTimer(Some(hwnd), SAVE_TIMER);
         let _ = KillTimer(Some(hwnd), WIDGET_TIMER);
         if let Some(save) = app.borrow_mut().pending.take() {
-            let _ = save.join();
+            let _ = save.worker.join();
         }
         // Keep the mutex until the icon, state and window have all been destroyed.
         drop(_attachment);
@@ -355,14 +361,17 @@ unsafe fn message_loop(hwnd: HWND, state: &RefCell<App>) -> Result<()> {
                         continue;
                     }
                     SAVE_SETTINGS => {
-                        state.borrow_mut().start_save();
+                        state.borrow_mut().start_save(message.wParam.0 != 0);
                         continue;
                     }
                     CLOSE_SETTINGS => {
-                        let mut app = state.borrow_mut();
-                        if app.pending.is_none() {
-                            app.close_settings();
-                        }
+                        state
+                            .borrow_mut()
+                            .settings_close_action(message.wParam.0, message.lParam.0 as usize);
+                        continue;
+                    }
+                    SAVE_READY => {
+                        state.borrow_mut().finish_save();
                         continue;
                     }
                     WM_TIMER if message.wParam.0 == SAVE_TIMER => {
@@ -384,6 +393,7 @@ unsafe fn message_loop(hwnd: HWND, state: &RefCell<App>) -> Result<()> {
                         let chosen = menu.map_or(0, |menu| menu.track());
                         let mut app = state.borrow_mut();
                         if chosen == ABOUT {
+                            app.menu_source = None;
                             app.open_about(point);
                         } else {
                             app.command(chosen);
@@ -408,7 +418,14 @@ unsafe fn message_loop(hwnd: HWND, state: &RefCell<App>) -> Result<()> {
                 && message.message == WM_KEYDOWN
                 && message.wParam.0 as u16 == VK_ESCAPE.0
             {
-                let _ = PostMessageW(Some(hwnd), CLOSE_SETTINGS, WPARAM(0), LPARAM(0));
+                if !state
+                    .borrow()
+                    .dialog
+                    .as_ref()
+                    .is_some_and(settings::Dialog::dismiss_dropdown)
+                {
+                    let _ = PostMessageW(Some(hwnd), CLOSE_SETTINGS, WPARAM(0), LPARAM(0));
+                }
                 continue;
             }
             if message.message == WM_KEYDOWN && GetAncestor(message.hwnd, GA_ROOT) == hwnd {
@@ -467,10 +484,9 @@ struct App {
     refresh: HWND,
     renderer: Option<Renderer>,
     tokens: Tokens,
-    palette: Palette,
+    appearance: ResolvedTheme,
     thresholds: Thresholds,
     locale: Locale,
-    theme: Theme,
     system_ui: Option<UISettings>,
     created: u32,
     tray: Tray,
@@ -483,7 +499,7 @@ struct App {
     requested_resets: [Option<SystemTime>; 2],
     dpi: u32,
     showing: bool,
-    expanded: bool,
+    dashboard_mode: DashboardMode,
     hover: Hover,
     popup_anchor: Option<Rect>,
     config_path: Option<PathBuf>,
@@ -492,11 +508,18 @@ struct App {
     surface: Option<menu::Surface>,
     mouse_menu: Option<mouse_menu::MouseMenu>,
     settings_placement: settings::Placement,
-    pending: Option<thread::JoinHandle<std::result::Result<Config, String>>>,
+    pending: Option<PendingSave>,
+    close_after_save: bool,
     crossings: Crossings,
     smart_alerts: SmartAlerts,
     notification_scope: Option<String>,
-    overlay: Option<Overlay>,
+    monitors: Option<Manager>,
+    menu_source: Option<(POINT, Option<String>)>,
+}
+
+struct PendingSave {
+    worker: thread::JoinHandle<()>,
+    result: mpsc::Receiver<std::result::Result<Config, String>>,
 }
 
 impl App {
@@ -507,6 +530,7 @@ impl App {
             match message {
                 message if message == self.created => {
                     self.configure_widget();
+                    self.widget_dirty();
                     self.tray_retry = Some(TRAY_WARNING_ATTEMPTS);
                     self.try_register_tray();
                 }
@@ -556,13 +580,13 @@ impl App {
                 }
                 WM_TIMER if wparam.0 == WIDGET_TIMER => self.tick_widget(),
                 WIDGET_DIRTY => {
-                    if let Some(widget) = &mut self.overlay {
-                        widget.taskbar_changed();
+                    if let Some(monitors) = &mut self.monitors {
+                        monitors.taskbar_changed(wparam.0, HWND(lparam.0 as *mut _));
                     }
                 }
                 WIDGET_FOREGROUND => {
-                    if let Some(widget) = &mut self.overlay {
-                        widget.foreground_changed();
+                    if let Some(monitors) = &mut self.monitors {
+                        monitors.foreground_changed();
                     }
                 }
                 WIDGET_CONTEXT_MENU => {
@@ -573,6 +597,15 @@ impl App {
                     if mouse_menu::MouseMenu::has_target_at(self.hwnd, point) {
                         self.request_context_menu(point);
                     }
+                }
+                WM_POWERBROADCAST
+                    if matches!(wparam.0 as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMSUSPEND) =>
+                {
+                    self.widget_dirty();
+                    if self.hover.is_open() {
+                        self.hide();
+                    }
+                    return Some(LRESULT(1));
                 }
                 WM_TIMECHANGE => {
                     self.sync_usage();
@@ -588,14 +621,27 @@ impl App {
                     {
                         self.close_surface();
                     }
+                    if message != WM_DPICHANGED {
+                        self.widget_dirty();
+                    }
+                    if matches!(message, WM_DISPLAYCHANGE | WM_SETTINGCHANGE)
+                        && self.hover.is_open()
+                    {
+                        self.hide();
+                    }
                     if message == WM_DISPLAYCHANGE {
                         self.popup_anchor = None;
                     }
-                    self.widget_dirty();
-                    self.palette =
-                        select_palette(&self.tokens, &self.theme, self.system_ui.as_ref());
+                    self.appearance =
+                        resolve_theme(&self.tokens, &self.config.ui, self.system_ui.as_ref());
                     if let Some(dialog) = &self.dialog {
-                        dialog.set_palette(self.palette);
+                        dialog.set_palette(
+                            self.appearance.palette,
+                            system_is_dark(self.system_ui.as_ref()),
+                        );
+                    }
+                    if let Some(surface) = &self.surface {
+                        let _ = surface.set_palette(&self.tokens, self.appearance.palette);
                     }
                     self.dpi = GetDpiForWindow(self.hwnd).max(96);
                     if let Some(renderer) = &mut self.renderer {
@@ -610,6 +656,7 @@ impl App {
                     }
                 }
                 WM_PAINT => self.paint(),
+                WM_PRINTCLIENT => self.paint_client(HDC(wparam.0 as *mut _)),
                 WM_ERASEBKGND => return Some(LRESULT(1)),
                 WM_DRAWITEM => {
                     let item = (lparam.0 as *const DRAWITEMSTRUCT).as_ref()?;
@@ -682,12 +729,11 @@ impl App {
             .into_iter()
             .min_by_key(|size| size.abs_diff(system_size))
             .unwrap_or(16) as usize;
-        let mut palette = self.palette;
-        if self.freshness == Freshness::Stale {
-            palette.healthy = palette.unknown;
-            palette.warning = palette.unknown;
-            palette.critical = palette.unknown;
-        }
+        let palette = if self.freshness == Freshness::Stale {
+            self.appearance.palette.stale_limits()
+        } else {
+            self.appearance.palette
+        };
         let pixels = icon_pixels(size, palette, self.thresholds, self.remaining());
         self.tray.update(add, size, &pixels, &self.title())
     }
@@ -760,9 +806,7 @@ impl App {
 
     fn show(&mut self) -> Result<()> {
         self.hover = Hover::Idle;
-        if !self.showing {
-            self.popup_anchor = self.overlay.as_ref().and_then(Overlay::anchor);
-        }
+        self.popup_anchor = None;
         self.show_popup(true)
     }
 
@@ -849,17 +893,17 @@ impl App {
                 self.dpi = dpi;
                 let _ = self.update_tray(false);
             }
-            let popup = &self.tokens.popup;
+            let dashboard = &self.tokens.dashboard;
             let work = as_rect(info.rcWork);
-            let expanded = self.config.smart_monitor.popup_mode == PopupMode::Expanded
-                && popup.expanded_fits(work, dpi);
-            if self.expanded != expanded
-                && let Some(renderer) = &mut self.renderer
-            {
-                renderer.reset_surface();
-            }
-            self.expanded = expanded;
-            let (width, height) = popup.size(expanded);
+            let Some(mode) = dashboard.fit(self.config.ui.dashboard, work, dpi) else {
+                self.hide();
+                return Err(Error::new(
+                    E_FAIL,
+                    "Dashboard does not fit the monitor work area",
+                ));
+            };
+            self.dashboard_mode = mode;
+            let (width, height) = dashboard.size(mode);
             let bounds = place_popup(
                 as_rect(anchor),
                 work,
@@ -877,24 +921,23 @@ impl App {
                 height,
                 SWP_NOACTIVATE,
             )?;
-            let diameter = px(popup.radius * 2, dpi);
+            let diameter = px(dashboard.radius(mode) * 2, dpi);
             let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
             if !region.is_invalid() && SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             }
-            let (width, height) = popup.size(expanded);
-            for (button, x, y, size) in [
-                (self.settings, width - 48, 20, 32),
-                (self.refresh, width - 44, height - 44, 28),
-            ] {
-                let (left, top) = (px(x, dpi), px(y, dpi));
+            for (button, rect) in [self.settings, self.refresh]
+                .into_iter()
+                .zip(dashboard.buttons(mode))
+            {
+                let (left, top) = (px(rect.left, dpi), px(rect.top, dpi));
                 SetWindowPos(
                     button,
                     None,
                     left,
                     top,
-                    px(x + size, dpi) - left,
-                    px(y + size, dpi) - top,
+                    px(rect.right, dpi) - left,
+                    px(rect.bottom, dpi) - top,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 )?;
             }
@@ -946,34 +989,50 @@ impl App {
                 }
             }
         }
-        let menu_theme = match self.overlay.as_ref().and_then(Overlay::taskbar_is_dark) {
-            Some(true) => Theme::Dark,
-            Some(false) => Theme::Light,
-            None => Theme::System,
-        };
-        let palette = select_palette(&self.tokens, &menu_theme, self.system_ui.as_ref());
+        let monitor = self
+            .monitors
+            .as_ref()
+            .and_then(|monitors| monitors.id_at(point))
+            .map(str::to_owned);
+        let mut menu_ui = self.config.ui.clone();
+        let custom = menu_ui.monitors.mode == MonitorMode::Custom;
+        if custom
+            && let Some(id) = monitor.as_deref()
+            && let Some((widget, position)) = menu_ui.monitors.widget_for(Some(id), false, &menu_ui)
+        {
+            menu_ui.widget = widget;
+            menu_ui.position = position;
+        }
+        let can_change_widget = !custom || monitor.is_some();
+        self.menu_source = Some((point, monitor));
+        let taskbar_dark = (self.config.ui.theme == Theme::System)
+            .then(|| {
+                self.monitors
+                    .as_ref()
+                    .and_then(|monitors| monitors.dark_at(point))
+            })
+            .flatten();
+        let palette = self
+            .appearance
+            .alternative
+            .filter(|palette| Some(palette.dark) == taskbar_dark)
+            .unwrap_or(self.appearance.palette);
         let (utc, date, _) = notifications::time_fields(SystemClock.now().utc);
         let menu = menu::native::NativeMenu::new(menu::native::Context {
             owner: self.hwnd,
             point,
             tokens: &self.tokens,
             palette,
-            ui: &self.config.ui,
-            popup_mode: self.config.smart_monitor.popup_mode,
+            ui: &menu_ui,
             dnd: self.config.notifications.dnd.effective(utc, date),
             can_save: self.pending.is_none() && self.dialog.is_none() && self.config_path.is_some(),
+            can_change_widget,
             saving: self.pending.is_some(),
         });
         if menu.is_err()
             && self.mouse_menu.is_some()
-            && let Ok(surface) = menu::Surface::open(
-                self.hwnd,
-                point,
-                &self.locale,
-                &self.tokens,
-                self.palette,
-                false,
-            )
+            && let Ok(surface) =
+                menu::Surface::open(self.hwnd, point, &self.locale, &self.tokens, palette, false)
         {
             mouse_menu::MouseMenu::set_popup(Some(surface.hwnd()));
             self.surface = Some(surface);
@@ -1019,16 +1078,20 @@ impl App {
             point,
             &self.locale,
             &self.tokens,
-            self.palette,
+            self.appearance.palette,
             true,
         )
         .ok();
     }
 
     fn command(&mut self, command: usize) {
+        let source = self.menu_source.take();
         match command {
             OPEN => {
-                let _ = self.show();
+                self.hover = Hover::Idle;
+                self.popup_anchor =
+                    source.and_then(|(point, _)| self.monitors.as_ref()?.anchor_at(point));
+                let _ = self.show_popup(true);
             }
             REFRESH => self.live.request_refresh(),
             menu::REPOSITORY => {
@@ -1051,7 +1114,7 @@ impl App {
                         }
                     });
             }
-            SETTINGS => {
+            SETTINGS | menu::native::MONITOR_SETTINGS => {
                 if self.pending.is_some() && self.dialog.is_none() {
                     return;
                 }
@@ -1059,20 +1122,12 @@ impl App {
                 if let Some(dialog) = &self.dialog {
                     dialog.show();
                 } else {
-                    match settings::Dialog::open(
-                        self.hwnd,
-                        &self.config,
-                        self.config_path.as_deref(),
-                        self.settings_placement.point,
-                        &self.tokens,
-                        self.palette,
-                    ) {
-                        Ok(dialog) => {
-                            dialog.set_history_message(self.history_label().unwrap_or(""));
-                            self.dialog = Some(dialog);
-                        }
-                        Err(error) => self.settings_error(&error.to_string()),
-                    }
+                    self.open_settings();
+                }
+                if command == menu::native::MONITOR_SETTINGS
+                    && let Some(dialog) = &self.dialog
+                {
+                    dialog.show_monitors();
                 }
             }
             // SAFETY: This requests shutdown of the current thread's message pump.
@@ -1084,14 +1139,37 @@ impl App {
             {
                 let mut next = self.config.clone();
                 let (utc, date, _) = notifications::time_fields(SystemClock.now().utc);
-                if let Some(mode) = menu::native::popup_selection(command) {
-                    if next.smart_monitor.popup_mode != mode {
-                        next.smart_monitor.popup_mode = mode;
+                if let Some(mode) = menu::native::monitor_selection(command) {
+                    if mode == MonitorMode::Selected && next.ui.monitors.selected.is_none() {
+                        self.command(menu::native::MONITOR_SETTINGS);
+                    } else if next.ui.monitors.mode != mode {
+                        next.ui.monitors.mode = mode;
+                        self.queue_save(next);
+                    }
+                } else if let Some(mode) = menu::native::popup_selection(command) {
+                    if next.ui.dashboard.mode != mode {
+                        next.ui.dashboard.mode = mode;
+                        self.queue_save(next);
+                    }
+                } else if let Some(scheme) = menu::native::scheme_selection(command) {
+                    if next.ui.appearance.color_scheme != scheme {
+                        next.ui.appearance.color_scheme = scheme;
                         self.queue_save(next);
                     }
                 } else if let Some(dnd) = menu::native::dnd_selection(command, utc, date) {
                     if next.notifications.dnd != dnd {
                         next.notifications.dnd = dnd;
+                        self.queue_save(next);
+                    }
+                } else if next.ui.monitors.mode == MonitorMode::Custom {
+                    if let Some((point, Some(id))) = source
+                        && self
+                            .monitors
+                            .as_ref()
+                            .and_then(|monitors| monitors.id_at(point))
+                            == Some(id.as_str())
+                        && menu::native::widget_override_selection(&mut next.ui, &id, command)
+                    {
                         self.queue_save(next);
                     }
                 } else if menu::native::widget_selection(&mut next.ui, command) {
@@ -1103,59 +1181,104 @@ impl App {
     }
 
     fn configure_widget(&mut self) {
-        if self.config.ui.mode == Mode::Auto {
-            if self.overlay.is_none() {
-                self.overlay = Overlay::new(self.hwnd, self.config.ui.position);
-                // SAFETY: The sampling timer belongs to this UI thread's live tray window.
-                if self.overlay.is_some()
-                    && unsafe { SetTimer(Some(self.hwnd), WIDGET_TIMER, 60, None) } == 0
-                {
-                    self.overlay = None;
-                }
-            }
-            if let Some(widget) = &mut self.overlay {
-                widget.position = self.config.ui.position;
-            }
-            self.widget_dirty();
-        } else {
-            self.overlay = None;
-            // SAFETY: Removing this optional timer from the owning window is idempotent.
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), WIDGET_TIMER);
+        if self.monitors.is_none() {
+            self.monitors = Manager::new(self.hwnd);
+        }
+        if let Some(monitors) = &mut self.monitors {
+            monitors.configure(&self.config.ui);
+            let delay = if self.config.ui.mode == Mode::Auto {
+                60
+            } else {
+                250
+            };
+            // SAFETY: The sampling timer belongs to the UI thread's tray window.
+            if unsafe { SetTimer(Some(self.hwnd), WIDGET_TIMER, delay, None) } == 0 {
+                self.monitors = None;
             }
         }
     }
 
     fn widget_dirty(&mut self) {
-        if let Some(widget) = &mut self.overlay {
-            widget.invalidate();
+        if let Some(monitors) = &mut self.monitors {
+            monitors.invalidate();
         }
     }
 
     fn tick_widget(&mut self) {
-        let limits = self.remaining().map(|value| {
-            let band = if self.freshness == Freshness::Stale {
+        let now = SystemClock.now();
+        let view = usage_view(&self.update, &self.config.provider, now.monotonic);
+        let windows = [WindowKind::FiveHours, WindowKind::SevenDays]
+            .map(|kind| view.snapshot.and_then(|snapshot| snapshot.window(kind)));
+        let limits = windows.map(|window| {
+            let value = window.map(|window| window.remaining);
+            let band = if view.freshness == Freshness::Stale {
                 LimitBand::Unknown
             } else {
                 self.thresholds.classify(value)
             };
             (value, band)
         });
+        let mut details = widget::Details {
+            locale: self.locale,
+            ..Default::default()
+        };
+        if view.freshness == Freshness::Fresh {
+            details.reset_minutes = windows.map(|window| match window?.reset_status(now.utc) {
+                ResetStatus::Remaining(duration) => Some(
+                    duration
+                        .as_secs()
+                        .saturating_add(u64::from(duration.subsec_nanos() > 0))
+                        .div_ceil(60),
+                ),
+                _ => None,
+            });
+            if let Some(snapshot) = self.current_analytics() {
+                details.trends = std::array::from_fn(|i| snapshot.windows[i].trend_direction());
+            }
+        }
         let hover_suppressed = mouse_menu::MouseMenu::native_active()
             || self.surface.is_some()
             || self.dialog.is_some()
             || (self.showing && !self.hover.is_open());
-        let anchor = if let Some(widget) = &mut self.overlay {
-            widget.tick(
+        let anchor = if let Some(monitors) = &mut self.monitors {
+            if monitors.update(&self.config.ui)
+                && let Some(dialog) = &self.dialog
+            {
+                dialog.update_monitors(monitors.monitors());
+            }
+            monitors.draw(
                 &self.tokens,
-                self.palette,
-                limits,
-                self.update.state.connection(),
+                &self.config.ui,
+                &WidgetFrame {
+                    appearance: self.appearance,
+                    limits,
+                    connection: view.connection,
+                    details,
+                },
             );
-            widget.hover_anchor(self.hover.is_open())
+            monitors.hover_anchor(self.hover.is_open())
         } else {
             None
         };
+        if self.showing
+            && self.popup_anchor.is_some_and(|anchor| {
+                self.monitors
+                    .as_ref()
+                    .is_none_or(|monitors| !monitors.owns_anchor(anchor))
+            })
+        {
+            if self.hover.is_open() {
+                self.hide();
+            } else {
+                self.popup_anchor = None;
+                let _ = self.position();
+                self.invalidate();
+            }
+        } else if self.hover.is_open() && anchor.is_some() && self.popup_anchor != anchor {
+            self.popup_anchor = anchor;
+            let _ = self.position();
+            self.invalidate();
+        }
         if hover_suppressed {
             self.hover = Hover::Idle;
             return;
@@ -1187,7 +1310,28 @@ impl App {
         }
     }
 
-    fn start_save(&mut self) {
+    fn open_settings(&mut self) {
+        match settings::Dialog::open(
+            self.hwnd,
+            &self.config,
+            self.config_path.as_deref(),
+            self.settings_placement.state,
+            &self.tokens,
+            self.appearance.palette,
+            system_is_dark(self.system_ui.as_ref()),
+        ) {
+            Ok(dialog) => {
+                if let Some(monitors) = &self.monitors {
+                    dialog.update_monitors(monitors.monitors());
+                }
+                dialog.set_history_message(self.history_label().unwrap_or(""));
+                self.dialog = Some(dialog);
+            }
+            Err(error) => self.settings_error(&error.to_string()),
+        }
+    }
+
+    fn start_save(&mut self, close: bool) {
         if self.pending.is_some() {
             return;
         }
@@ -1207,30 +1351,55 @@ impl App {
                 return;
             }
         };
+        if next == self.config {
+            if close {
+                self.close_settings();
+            }
+            return;
+        }
         self.queue_save(next);
+        self.close_after_save = close && self.pending.is_some();
     }
 
     fn queue_save(&mut self, next: Config) {
         // SAFETY: The dialog and timer belong to the UI thread. The worker owns its data
         // and performs file and shortcut operations without touching any native controls.
         unsafe {
-            if SetTimer(Some(self.hwnd), SAVE_TIMER, 50, None) == 0 {
+            if SetTimer(Some(self.hwnd), SAVE_TIMER, 250, None) == 0 {
                 self.settings_error("Could not start the settings save");
                 return;
             }
         }
         let previous = self.config.clone();
         let path = self.config_path.clone();
+        let owner = self.hwnd.0 as isize;
+        let (publish, result) = mpsc::sync_channel(1);
         let save = thread::Builder::new()
             .name("save-settings".into())
             .spawn(move || {
-                let path = path.ok_or_else(|| "No configuration path is available".to_owned())?;
-                persist_settings(&path, &previous, &next)?;
-                Ok(next)
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    let path =
+                        path.ok_or_else(|| "No configuration path is available".to_owned())?;
+                    persist_settings(&path, &previous, &next)?;
+                    Ok(next)
+                }))
+                .unwrap_or_else(|_| Err("Settings save failed".into()));
+                if publish.send(outcome).is_ok() {
+                    // SAFETY: Shutdown joins this worker before destroying its owner.
+                    // The message carries no pointers. The immutable result is in the channel.
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(owner as *mut _)),
+                            SAVE_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
             });
         match save {
-            Ok(save) => {
-                self.pending = Some(save);
+            Ok(worker) => {
+                self.pending = Some(PendingSave { worker, result });
                 // SAFETY: The settings window is owned by this thread and lives through EnableWindow.
                 if let Some(dialog) = &self.dialog {
                     unsafe {
@@ -1249,12 +1418,15 @@ impl App {
     }
 
     fn finish_save(&mut self) {
-        if self.pending.as_ref().is_none_or(|save| !save.is_finished()) {
-            return;
-        }
-        let Some(save) = self.pending.take() else {
-            return;
+        let result = match self.pending.as_ref().map(|save| save.result.try_recv()) {
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => Err("Settings save failed".into()),
+            _ => return,
         };
+        if let Some(save) = self.pending.take() {
+            // The worker has completed file I/O and only posts its UI notification.
+            let _ = save.worker.join();
+        }
         // SAFETY: The save timer and the active dialog are owned by this thread.
         unsafe {
             let _ = KillTimer(Some(self.hwnd), SAVE_TIMER);
@@ -1262,11 +1434,19 @@ impl App {
                 let _ = EnableWindow(dialog.hwnd(), true);
             }
         }
-        let result = save
-            .join()
-            .unwrap_or_else(|_| Err("Settings save failed".into()));
+        let close = std::mem::take(&mut self.close_after_save);
         match result {
-            Ok(config) => self.apply_settings(config),
+            Ok(config) => {
+                let reopen =
+                    !close && self.dialog.is_some() && self.config.ui.locale != config.ui.locale;
+                if close || reopen {
+                    self.close_settings();
+                }
+                self.apply_settings(config);
+                if reopen {
+                    self.open_settings();
+                }
+            }
             Err(error) => self.settings_error(&error),
         }
     }
@@ -1320,12 +1500,23 @@ impl App {
         {
             history.configure(config.history, config.general.notifications);
         }
-        self.theme = config.ui.theme;
         self.locale = config.ui.locale;
         self.config = config;
-        self.palette = select_palette(&self.tokens, &self.theme, self.system_ui.as_ref());
-        self.close_settings();
+        let appearance = resolve_theme(&self.tokens, &self.config.ui, self.system_ui.as_ref());
+        self.appearance = appearance;
+        if let Some(surface) = &self.surface {
+            let _ = surface.set_palette(&self.tokens, self.appearance.palette);
+        }
+        if let Some(dialog) = &self.dialog {
+            dialog.set_palette(
+                self.appearance.palette,
+                system_is_dark(self.system_ui.as_ref()),
+            );
+        }
         self.configure_widget();
+        if self.monitors.is_some() {
+            self.tick_widget();
+        }
         if self.showing {
             let _ = self.position();
         }
@@ -1336,9 +1527,52 @@ impl App {
 
     fn close_settings(&mut self) {
         if let Some(dialog) = self.dialog.take()
-            && let Some(point) = dialog.position()
+            && let Some(placement) = dialog.placement()
         {
-            self.settings_placement.remember(point);
+            self.settings_placement.remember(placement);
+        }
+    }
+
+    fn settings_close_action(&mut self, action: usize, section: usize) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(dialog) = &self.dialog else { return };
+        if action == 2 {
+            dialog.reset_section(section, &self.locale);
+            return;
+        }
+        if action == 1
+            || dialog
+                .read(&self.config)
+                .is_ok_and(|draft| draft == self.config)
+        {
+            self.close_settings();
+            return;
+        }
+        let title = wide(local(
+            &self.locale,
+            "Несохранённые изменения",
+            "Unsaved changes",
+        ));
+        let question = wide(local(
+            &self.locale,
+            "Сохранить изменения перед закрытием?",
+            "Save changes before closing?",
+        ));
+        // SAFETY: The dialog and both text buffers remain live for the modal prompt.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(dialog.hwnd()),
+                PCWSTR(question.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3,
+            )
+        };
+        match answer {
+            IDYES => self.start_save(true),
+            IDNO => self.close_settings(),
+            _ => {}
         }
     }
 
@@ -1396,6 +1630,9 @@ impl App {
     }
 
     fn history_label(&self) -> Option<&'static str> {
+        if !self.config.history.enabled {
+            return Some(local(&self.locale, "История выключена", "History disabled"));
+        }
         let status = self.history.as_ref().map(History::status);
         match status {
             Some(history::Status::Unavailable) => Some(local(
@@ -1416,7 +1653,7 @@ impl App {
             {
                 Some(local(&self.locale, "Сбор статистики", "Collecting history"))
             }
-            None if self.config.history.enabled => Some(local(
+            None => Some(local(
                 &self.locale,
                 "История недоступна",
                 "History unavailable",
@@ -1449,59 +1686,64 @@ impl App {
     }
 
     fn paint(&mut self) {
-        let history = self.history_label();
-        let analytics = self.expanded.then(|| self.current_analytics()).flatten();
-        // SAFETY: Pair every BeginPaint with EndPaint; rendering uses this thread's window.
+        // SAFETY: Pair BeginPaint and EndPaint on the owning UI thread.
         unsafe {
             let mut paint = PAINTSTRUCT::default();
-            BeginPaint(self.hwnd, &mut paint);
+            let dc = BeginPaint(self.hwnd, &mut paint);
+            self.paint_client(dc);
+            let _ = EndPaint(self.hwnd, &paint);
+        }
+    }
+
+    fn paint_client(&mut self, dc: HDC) {
+        if !self.showing || dc.is_invalid() {
+            return;
+        }
+        let history = self.history_label();
+        let analytics = (self.dashboard_mode != DashboardMode::Compact)
+            .then(|| self.current_analytics())
+            .flatten();
+        // SAFETY: The client rectangle lives through the synchronous window query.
+        unsafe {
             let mut client = RECT::default();
-            if self.showing
-                && GetClientRect(self.hwnd, &mut client).is_ok()
+            if GetClientRect(self.hwnd, &mut client).is_ok()
                 && client.right > 0
                 && client.bottom > 0
                 && let Some(renderer) = &mut self.renderer
             {
+                let now = SystemClock.now();
+                let view = usage_view(&self.update, &self.config.provider, now.monotonic);
+                let status = status_text(
+                    &self.locale,
+                    view.connection,
+                    view.freshness,
+                    self.update.error,
+                );
                 let frame = Frame {
-                    palette: self.palette,
+                    palette: self.appearance.palette,
                     thresholds: self.thresholds,
                     locale: &self.locale,
-                    view: usage_view(
-                        &self.update,
-                        &self.config.provider,
-                        SystemClock.now().monotonic,
-                    ),
-                    status: status_text(
-                        &self.locale,
-                        self.update.state.connection(),
-                        self.freshness,
-                        self.update.error,
-                    ),
+                    view,
+                    status,
                     plan: self.update.plan,
                     history,
-                    expanded: self.expanded,
+                    mode: self.dashboard_mode,
+                    options: self.config.ui.dashboard,
                     analytics: analytics.as_deref(),
                     analytics_config: self.config.analytics,
-                    now: SystemClock.now().utc,
+                    now: now.utc,
                 };
-                let _ = renderer.paint(
-                    self.hwnd,
-                    self.dpi,
-                    (client.right as u32, client.bottom as u32),
-                    &self.tokens.popup,
-                    frame,
-                );
+                let _ = renderer.paint_to_dc(dc, self.dpi, &client, &self.tokens.dashboard, frame);
             }
-            let _ = EndPaint(self.hwnd, &paint);
         }
     }
 
     fn paint_button(&self, item: &DRAWITEMSTRUCT) {
         let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
         let rgb = if selected {
-            self.palette.card
+            self.appearance.palette.card
         } else {
-            self.palette.control
+            self.appearance.palette.control
         };
         let (mut label, size) = if item.hwndItem == self.settings {
             (['⚙' as u16], 20)
@@ -1517,7 +1759,7 @@ impl App {
                 let _ = DeleteObject(brush.into());
             }
             let previous_mode = SetBkMode(item.hDC, TRANSPARENT);
-            let previous_color = SetTextColor(item.hDC, colorref(self.palette.text));
+            let previous_color = SetTextColor(item.hDC, colorref(self.appearance.palette.text));
             let font = CreateFontW(
                 -px(size, self.dpi),
                 0,
@@ -1557,7 +1799,7 @@ impl App {
                 SetBkMode(item.hDC, BACKGROUND_MODE(previous_mode as u32));
             }
             if item.itemState.0 & ODS_FOCUS.0 != 0 {
-                let focus = CreateSolidBrush(colorref(self.palette.accent));
+                let focus = CreateSolidBrush(colorref(self.appearance.palette.accent));
                 if !focus.is_invalid() {
                     let mut edge = item.rcItem;
                     for _ in 0..px(2, self.dpi) {
@@ -1680,7 +1922,7 @@ fn status_text(
     }
 }
 
-fn select_palette(tokens: &Tokens, theme: &Theme, system: Option<&UISettings>) -> Palette {
+fn resolve_theme(tokens: &Tokens, ui: &UiConfig, system: Option<&UISettings>) -> ResolvedTheme {
     let mut contrast = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
@@ -1696,7 +1938,7 @@ fn select_palette(tokens: &Tokens, theme: &Theme, system: Option<&UISettings>) -
         .is_ok()
             && contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0
     };
-    if high_contrast {
+    let high_contrast = high_contrast.then(|| {
         let color = |index| {
             // SAFETY: These valid system color indices require no caller-owned pointers.
             let value = unsafe { GetSysColor(index) };
@@ -1705,35 +1947,42 @@ fn select_palette(tokens: &Tokens, theme: &Theme, system: Option<&UISettings>) -
         let background = color(COLOR_WINDOW);
         let foreground = color(COLOR_WINDOWTEXT);
         let accent = color(COLOR_HIGHLIGHT);
-        return Palette {
+        Palette {
             window: background,
             card: background,
-            control: color(COLOR_BTNFACE),
+            control: background,
             border: foreground,
+            control_border: foreground,
             text: foreground,
             secondary: foreground,
             track: color(COLOR_GRAYTEXT),
-            healthy: accent,
-            warning: accent,
-            critical: accent,
+            healthy: foreground,
+            warning: foreground,
+            critical: foreground,
+            exhausted: foreground,
             unknown: foreground,
+            stale: foreground,
             accent,
-        };
-    }
-    let dark = match theme {
-        Theme::Light => false,
-        Theme::Dark => true,
-        Theme::System => system
-            .and_then(|ui| ui.GetColorValue(UIColorType::Background).ok())
-            .is_some_and(|color| {
-                u16::from(color.R) + u16::from(color.G) + u16::from(color.B) < 384
-            }),
-    };
-    if dark {
-        tokens.themes.dark
-    } else {
-        tokens.themes.light
-    }
+            on_accent: color(COLOR_HIGHLIGHTTEXT),
+            dark: false,
+            high_contrast: true,
+            indicate_without_color: true,
+        }
+    });
+    let system_dark = system_is_dark(system);
+    tokens.accents.resolve(
+        &tokens.themes,
+        ui.theme,
+        ui.appearance,
+        system_dark,
+        high_contrast,
+    )
+}
+
+fn system_is_dark(system: Option<&UISettings>) -> bool {
+    system
+        .and_then(|ui| ui.GetColorValue(UIColorType::Background).ok())
+        .is_some_and(|color| u16::from(color.R) + u16::from(color.G) + u16::from(color.B) < 384)
 }
 
 fn as_rect(rect: RECT) -> Rect {

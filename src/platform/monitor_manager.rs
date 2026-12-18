@@ -1,0 +1,298 @@
+use std::{
+    collections::BTreeMap,
+    sync::mpsc::TryRecvError,
+    time::{Duration, Instant},
+};
+
+use windows::Win32::Foundation::{HWND, POINT};
+
+use super::{
+    monitors::Display,
+    taskbar::{Hook, MonitorScan, ScanRequest, Scanner},
+    widget::{Details, Overlay},
+};
+use crate::{
+    config::{Mode, MonitorMode, UiConfig},
+    domain::{
+        state::Connection,
+        usage::{LimitBand, RemainingPercent},
+    },
+    ui::{Rect, ResolvedTheme, Tokens},
+};
+
+const DEBOUNCE: Duration = Duration::from_millis(150);
+const GEOMETRY_INTERVAL: Duration = Duration::from_millis(600);
+const TOPOLOGY_INTERVAL: Duration = Duration::from_secs(15);
+const RECOVERY_INTERVAL: Duration = Duration::from_millis(60);
+const MAX_RECOVERY_SCANS: u8 = 3;
+
+pub(super) struct WidgetFrame {
+    pub appearance: ResolvedTheme,
+    pub limits: [(Option<RemainingPercent>, LimitBand); 2],
+    pub connection: Connection,
+    pub details: Details,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MonitorInfo {
+    pub display: Display,
+    pub dpi: Option<u32>,
+}
+
+pub(super) struct Manager {
+    owner: HWND,
+    scanner: Scanner,
+    _hooks: Option<[Hook; 2]>,
+    pending: bool,
+    generation: u64,
+    next_scan: Instant,
+    next_topology: Instant,
+    recovery_scans: u8,
+    displays: Vec<MonitorScan>,
+    overlays: BTreeMap<String, Overlay>,
+}
+
+impl Manager {
+    pub fn new(owner: HWND) -> Option<Self> {
+        let now = Instant::now();
+        Some(Self {
+            owner,
+            scanner: Scanner::start()?,
+            _hooks: Hook::install(),
+            pending: false,
+            generation: 0,
+            next_scan: now,
+            next_topology: now,
+            recovery_scans: 0,
+            displays: Vec::new(),
+            overlays: BTreeMap::new(),
+        })
+    }
+
+    pub fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.next_scan = Instant::now() + DEBOUNCE;
+        self.next_topology = self.next_scan;
+        self.recovery_scans = 0;
+        self.displays.clear();
+        for overlay in self.overlays.values_mut() {
+            overlay.invalidate();
+        }
+    }
+
+    pub fn taskbar_changed(&mut self, handle: usize, moved_child: HWND) {
+        for item in &self.displays {
+            if item
+                .geometry
+                .as_ref()
+                .is_some_and(|geometry| geometry.taskbar.handle == handle)
+                && let Some(overlay) = self.overlays.get_mut(&item.display.source)
+            {
+                // Native child movement outside a verified footprint cannot obscure it.
+                // Periodic UI Automation scans still reconcile the full taskbar layout.
+                if overlay.child_moved_outside(moved_child) {
+                    return;
+                }
+                overlay.taskbar_changed();
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.next_scan = self.next_scan.min(Instant::now() + DEBOUNCE);
+    }
+
+    pub fn foreground_changed(&mut self) {
+        for overlay in self.overlays.values_mut() {
+            overlay.foreground_changed();
+        }
+        self.next_scan = self.next_scan.min(Instant::now() + DEBOUNCE);
+    }
+
+    pub fn configure(&mut self, ui: &UiConfig) {
+        self.overlays.retain(|source, _| {
+            ui.mode == Mode::Auto
+                && self.displays.iter().any(|item| {
+                    item.display.source == *source
+                        && ui
+                            .monitors
+                            .widget_for(item.display.id.as_deref(), item.display.primary, ui)
+                            .is_some()
+                })
+        });
+        self.next_scan = self.next_scan.min(Instant::now());
+    }
+
+    pub fn update(&mut self, ui: &UiConfig) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        match self.scanner.result() {
+            Ok(mut scan) => {
+                self.pending = false;
+                if scan.generation == self.generation {
+                    // Focus changes don't alter the measured layout. Validate the current
+                    // shell state before accepting a result that crossed a focus change.
+                    for item in &mut scan.displays {
+                        if item
+                            .geometry
+                            .as_ref()
+                            .is_some_and(|geometry| !geometry.can_show())
+                        {
+                            item.geometry = None;
+                        }
+                    }
+                    self.overlays.retain(|source, _| {
+                        ui.mode == Mode::Auto
+                            && scan.displays.iter().any(|item| {
+                                item.display.source == *source
+                                    && ui
+                                        .monitors
+                                        .widget_for(
+                                            item.display.id.as_deref(),
+                                            item.display.primary,
+                                            ui,
+                                        )
+                                        .is_some()
+                                    && self
+                                        .displays
+                                        .iter()
+                                        .any(|previous| previous.display == item.display)
+                            })
+                    });
+                    let lost_layout = scan.displays.iter().any(|item| {
+                        item.geometry.is_none() && self.overlays.contains_key(&item.display.source)
+                    });
+                    if lost_layout {
+                        if self.recovery_scans < MAX_RECOVERY_SCANS {
+                            self.recovery_scans += 1;
+                            self.next_scan = self.next_scan.min(now + RECOVERY_INTERVAL);
+                        }
+                    } else {
+                        self.recovery_scans = 0;
+                    }
+                    for item in &scan.displays {
+                        if let Some(overlay) = self.overlays.get_mut(&item.display.source) {
+                            overlay.update_geometry(scan.started, item.geometry.clone());
+                        } else if ui.mode == Mode::Auto
+                            && item.geometry.is_some()
+                            && let Some((_, position)) = ui.monitors.widget_for(
+                                item.display.id.as_deref(),
+                                item.display.primary,
+                                ui,
+                            )
+                            && let Some(mut overlay) = Overlay::new(self.owner, position)
+                        {
+                            overlay.update_geometry(scan.started, item.geometry.clone());
+                            self.overlays.insert(item.display.source.clone(), overlay);
+                        }
+                    }
+                    changed = !scan
+                        .displays
+                        .iter()
+                        .map(info)
+                        .eq(self.displays.iter().map(info));
+                    self.displays = scan.displays;
+                } else {
+                    self.next_scan = self.next_scan.min(now + DEBOUNCE);
+                }
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.overlays.clear();
+                return false;
+            }
+            Err(TryRecvError::Empty) => (),
+        }
+        if !self.pending && now >= self.next_scan {
+            let discover = now >= self.next_topology;
+            self.pending = self.scanner.request(ScanRequest {
+                generation: self.generation,
+                discover,
+                secondary: ui.monitors.mode != MonitorMode::Primary,
+            });
+            if self.pending && discover {
+                self.next_topology = now + TOPOLOGY_INTERVAL;
+            }
+            self.next_scan = now
+                + if ui.mode == Mode::Auto {
+                    GEOMETRY_INTERVAL
+                } else {
+                    TOPOLOGY_INTERVAL
+                };
+        }
+        changed
+    }
+
+    pub fn draw(&mut self, tokens: &Tokens, ui: &UiConfig, frame: &WidgetFrame) {
+        for item in &self.displays {
+            if let Some(overlay) = self.overlays.get_mut(&item.display.source)
+                && let Some((config, position)) =
+                    ui.monitors
+                        .widget_for(item.display.id.as_deref(), item.display.primary, ui)
+            {
+                overlay.position = position;
+                overlay.tick(
+                    tokens,
+                    frame.appearance,
+                    config,
+                    frame.limits,
+                    frame.connection,
+                    frame.details,
+                );
+            }
+        }
+    }
+
+    pub fn monitors(&self) -> Vec<MonitorInfo> {
+        self.displays.iter().map(info).collect()
+    }
+
+    pub fn hover_anchor(&self, popup_open: bool) -> Option<Rect> {
+        self.overlays
+            .values()
+            .find_map(|overlay| overlay.hover_anchor(popup_open))
+    }
+
+    pub fn anchor_at(&self, point: POINT) -> Option<Rect> {
+        self.overlays
+            .values()
+            .filter_map(Overlay::anchor)
+            .find(|rect| rect.contains_point(point.x, point.y))
+    }
+
+    pub fn owns_anchor(&self, anchor: Rect) -> bool {
+        self.overlays
+            .values()
+            .filter_map(Overlay::anchor)
+            .any(|rect| rect == anchor)
+    }
+
+    pub fn dark_at(&self, point: POINT) -> Option<bool> {
+        self.overlays
+            .values()
+            .find(|overlay| {
+                overlay
+                    .anchor()
+                    .is_some_and(|rect| rect.contains_point(point.x, point.y))
+            })
+            .and_then(Overlay::taskbar_is_dark)
+    }
+
+    pub fn id_at(&self, point: POINT) -> Option<&str> {
+        self.displays
+            .iter()
+            .find(|item| {
+                self.overlays
+                    .get(&item.display.source)
+                    .and_then(Overlay::anchor)
+                    .is_some_and(|rect| rect.contains_point(point.x, point.y))
+            })?
+            .display
+            .id
+            .as_deref()
+    }
+}
+
+fn info(item: &MonitorScan) -> MonitorInfo {
+    MonitorInfo {
+        display: item.display.clone(),
+        dpi: item.geometry.as_ref().map(|geometry| geometry.dpi),
+    }
+}

@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     mem::size_of,
     panic::{AssertUnwindSafe, catch_unwind},
 };
@@ -80,17 +80,12 @@ pub(super) struct Surface {
 struct Content {
     owner: HWND,
     about: bool,
-    palette: Palette,
     body: Object,
     title: Object,
     icons: Object,
-    background: Object,
-    border: Object,
-    hover_brush: Object,
-    pressed_brush: Object,
-    focus_brush: Object,
-    icon_brush: Object,
-    accent_brush: Object,
+    colors: RefCell<SurfaceColors>,
+    border_width: i32,
+    focus_width: i32,
     hover: Cell<HWND>,
     rows: Vec<Row>,
     radius: i32,
@@ -100,6 +95,47 @@ struct Content {
     icon_radius: i32,
     icon_gap: i32,
     row_inset: i32,
+}
+
+struct SurfaceColors {
+    palette: Palette,
+    background: Object,
+    border: Object,
+    hover_brush: Object,
+    pressed_brush: Object,
+    focus_brush: Object,
+    icon_brush: Object,
+    accent_brush: Object,
+}
+
+impl SurfaceColors {
+    fn new(tokens: &Tokens, palette: Palette, about: bool) -> Result<Self> {
+        let base = if about { palette.window } else { palette.card };
+        let interaction = |opacity| {
+            if palette.high_contrast {
+                palette.accent
+            } else {
+                tint(base, palette.text, opacity)
+            }
+        };
+        let tile = |ink, opacity| {
+            if palette.high_contrast {
+                base
+            } else {
+                tint(base, ink, opacity)
+            }
+        };
+        Ok(Self {
+            palette,
+            background: brush(base)?,
+            border: brush(palette.border)?,
+            hover_brush: brush(interaction(tokens.widget.hover_opacity))?,
+            pressed_brush: brush(interaction(tokens.widget.pressed_opacity))?,
+            focus_brush: brush(palette.accent)?,
+            icon_brush: brush(tile(palette.text, tokens.menu.icon_tint))?,
+            accent_brush: brush(tile(palette.accent, tokens.menu.accent_tint))?,
+        })
+    }
 }
 
 struct Row {
@@ -182,7 +218,7 @@ impl Surface {
             let dpi = GetDpiForWindow(hwnd).max(96);
             let p = |dip| px(dip, dpi);
             let padding = if about {
-                tokens.popup.padding
+                tokens.dashboard.padding
             } else {
                 menu.padding
             };
@@ -203,7 +239,9 @@ impl Surface {
                 SWP_NOACTIVATE | SWP_NOZORDER,
             )?;
             let radius = p(if about {
-                tokens.popup.radius
+                tokens
+                    .dashboard
+                    .radius(crate::config::DashboardMode::Compact)
             } else {
                 menu.radius
             });
@@ -318,24 +356,18 @@ impl Surface {
                     bottom: p(top + menu.separator).max(p(top) + 1),
                 }]
             };
-            let base = if about { palette.window } else { palette.card };
             let content = Box::new(Content {
                 owner,
                 about,
-                palette,
                 body,
                 title,
                 icons,
                 rows,
                 radius,
                 gutters,
-                background: brush(base)?,
-                border: brush(palette.border)?,
-                hover_brush: brush(tint(base, palette.text, tokens.widget.hover_opacity))?,
-                pressed_brush: brush(tint(base, palette.text, tokens.widget.pressed_opacity))?,
-                focus_brush: brush(palette.accent)?,
-                icon_brush: brush(tint(base, palette.text, menu.icon_tint))?,
-                accent_brush: brush(tint(base, palette.accent, menu.accent_tint))?,
+                colors: RefCell::new(SurfaceColors::new(tokens, palette, about)?),
+                border_width: p(tokens.borders.line).max(1),
+                focus_width: p(tokens.borders.focus).max(1),
                 hover: Cell::new(HWND::default()),
                 row_radius: p(menu.row_radius),
                 icon_tile: p(menu.icon_tile),
@@ -367,6 +399,24 @@ impl Surface {
 
     pub fn is_about(&self) -> bool {
         self.content.about
+    }
+
+    pub fn set_palette(&self, tokens: &Tokens, palette: Palette) -> Result<()> {
+        if self.content.colors.borrow().palette != palette {
+            self.content
+                .colors
+                .replace(SurfaceColors::new(tokens, palette, self.content.about)?);
+            // SAFETY: Invalidation is deferred. This window and its controls belong to the UI thread.
+            unsafe {
+                let _ = RedrawWindow(
+                    Some(self.hwnd()),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn filter_message(&self, message: &MSG) -> bool {
@@ -465,6 +515,7 @@ impl Content {
     }
 
     fn paint(&self, hwnd: HWND) {
+        let colors = self.colors.borrow();
         // SAFETY: BeginPaint and EndPaint are paired for the current WM_PAINT. The temporary
         // region and all brushes live through the synchronous GDI calls.
         unsafe {
@@ -472,7 +523,7 @@ impl Content {
             let dc = BeginPaint(hwnd, &mut paint);
             let mut bounds = RECT::default();
             if GetClientRect(hwnd, &mut bounds).is_ok() {
-                FillRect(dc, &bounds, HBRUSH(self.background.0.0));
+                FillRect(dc, &bounds, HBRUSH(colors.background.0.0));
                 let region = Object(
                     CreateRoundRectRgn(
                         0,
@@ -485,10 +536,16 @@ impl Content {
                     .into(),
                 );
                 if !region.0.is_invalid() {
-                    let _ = FrameRgn(dc, HRGN(region.0.0), HBRUSH(self.border.0.0), 1, 1);
+                    let _ = FrameRgn(
+                        dc,
+                        HRGN(region.0.0),
+                        HBRUSH(colors.border.0.0),
+                        self.border_width,
+                        self.border_width,
+                    );
                 }
                 for gutter in &self.gutters {
-                    FillRect(dc, gutter, HBRUSH(self.border.0.0));
+                    FillRect(dc, gutter, HBRUSH(colors.border.0.0));
                 }
             }
             let _ = EndPaint(hwnd, &paint);
@@ -496,6 +553,8 @@ impl Content {
     }
 
     fn draw_row(&self, item: &DRAWITEMSTRUCT, row: &Row) {
+        let colors = self.colors.borrow();
+        let palette = colors.palette;
         // SAFETY: The DRAWITEM payload and HDC are valid for this message. Changes to the
         // borrowed HDC are saved and restored before returning.
         unsafe {
@@ -507,13 +566,14 @@ impl Content {
             let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
             let hovered = self.hover.get() == row.hwnd;
             let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
-            FillRect(dc, &item.rcItem, HBRUSH(self.background.0.0));
+            let selected = palette.high_contrast && (pressed || hovered);
+            FillRect(dc, &item.rcItem, HBRUSH(colors.background.0.0));
             let fill = if pressed {
-                Some(&self.pressed_brush)
+                Some(&colors.pressed_brush)
             } else if hovered {
-                Some(&self.hover_brush)
+                Some(&colors.hover_brush)
             } else if self.about {
-                Some(&self.icon_brush)
+                Some(&colors.icon_brush)
             } else {
                 None
             };
@@ -525,7 +585,16 @@ impl Content {
                         let _ = FillRgn(dc, region, HBRUSH(fill.0.0));
                     }
                     if focused {
-                        let _ = FrameRgn(dc, region, HBRUSH(self.focus_brush.0.0), 1, 1);
+                        let _ = FrameRgn(
+                            dc,
+                            region,
+                            HBRUSH(colors.focus_brush.0.0),
+                            self.focus_width,
+                            self.focus_width,
+                        );
+                        if selected {
+                            let _ = DrawFocusRect(dc, &item.rcItem);
+                        }
                     }
                 }
             }
@@ -540,21 +609,25 @@ impl Content {
                 ..label
             };
             let primary = row.id == OPEN;
-            if !self.about {
+            if !self.about && !palette.high_contrast {
                 let tile = rounded_region(icon, self.icon_radius);
                 let tile_brush = if primary {
-                    &self.accent_brush
+                    &colors.accent_brush
                 } else {
-                    &self.icon_brush
+                    &colors.icon_brush
                 };
                 if !tile.0.is_invalid() {
                     let _ = FillRgn(dc, HRGN(tile.0.0), HBRUSH(tile_brush.0.0));
                 }
             }
-            let icon_color = if primary || hovered {
-                self.palette.accent
+            let icon_color = if selected {
+                palette.on_accent
+            } else if palette.high_contrast {
+                palette.text
+            } else if primary || hovered {
+                palette.accent
             } else {
-                self.palette.secondary
+                palette.secondary
             };
             SetTextColor(dc, colorref(icon_color));
             let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
@@ -562,7 +635,14 @@ impl Content {
             DrawTextW(dc, &mut [row.icon], &mut icon, flags | DT_CENTER);
             label.left = icon.right + self.icon_gap;
             label.right -= self.row_inset;
-            SetTextColor(dc, colorref(self.palette.text));
+            SetTextColor(
+                dc,
+                colorref(if selected {
+                    palette.on_accent
+                } else {
+                    palette.text
+                }),
+            );
             SelectObject(dc, self.body.0);
             DrawTextW(
                 dc,
@@ -605,9 +685,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 WM_CTLCOLORSTATIC => {
                     let dc = HDC(wp.0 as *mut _);
-                    SetTextColor(dc, colorref(content.palette.text));
-                    SetBkColor(dc, colorref(content.palette.window));
-                    return Some(LRESULT(content.background.0.0 as isize));
+                    let colors = content.colors.borrow();
+                    SetTextColor(dc, colorref(colors.palette.text));
+                    SetBkColor(dc, colorref(colors.palette.window));
+                    return Some(LRESULT(colors.background.0.0 as isize));
                 }
                 WM_ERASEBKGND => return Some(LRESULT(1)),
                 _ => return None,

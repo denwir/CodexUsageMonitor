@@ -229,10 +229,10 @@ fn message(locale: &Locale, notice: Notice) -> String {
             ratio
         ),
         Event::Spike(rate) => format!(
-            "{window} · {} {:.1} {}",
+            "{window} · {} {:.1}{}",
             tr("Расход вырос до", "Usage rose to"),
             rate,
-            tr("п.п./ч", "pp/h")
+            tr("%/ч", "%/h")
         ),
         Event::ConnectionLost => tr(
             "Нет связи с Codex 5 минут",

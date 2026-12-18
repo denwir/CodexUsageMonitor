@@ -4,6 +4,30 @@ mode = "auto"
 # position = "beside" # left, right, before, beside; omit for automatic placement
 locale = "ru-RU"
 
+[ui.appearance]
+color_scheme = "classic" # classic, fluent, emerald, aurora, violet, graphite
+color_mode = "semantic" # semantic, accent, monochrome
+
+[ui.widget]
+style = "dual_bar" # dual_bar, dual_ring, minimal, extended, trend_bar
+size = "medium" # small, medium, large, auto
+adaptive_size = true
+allow_style_fallback = true
+
+[ui.dashboard]
+mode = "standard" # compact, standard
+adaptive_layout = true
+show_forecast = true
+show_pace = true
+show_trends = true
+show_weekly_budget = true
+
+[ui.monitors]
+mode = "primary" # primary | selected | all | custom
+# Select a display and edit per-monitor overrides in Settings. Each unset override
+# inherits its corresponding global widget preference. Display identifiers are
+# saved once Windows provides a unique device path for the display.
+
 [provider]
 refresh_seconds = 120
 stale_seconds = 300
@@ -28,9 +52,6 @@ checkpoint_seconds = 300
 forecast_enabled = true
 pace_enabled = true
 mini_charts_enabled = true
-
-[smart_monitor]
-popup_mode = "expanded"
 
 [notifications.smart]
 forecast_risk = true

@@ -10,11 +10,10 @@ use windows::{
         Graphics::{Dwm::*, Gdi::*},
         UI::{
             Controls::{
-                DRAWITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_FOCUS, ODS_SELECTED, ODT_COMBOBOX,
-                SetScrollInfo, ShowScrollBar,
+                DRAWITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_COMBOBOX,
             },
-            HiDpi::GetSystemMetricsForDpi,
-            Input::KeyboardAndMouse::GetFocus,
+            HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -25,42 +24,51 @@ use windows::{
 use crate::ui::{Font, Palette, Rgb, Tokens, px};
 
 use super::super::{colorref, menu::native::resolve_font, widget::Object};
-use super::{APPLY, FORM_HEIGHT, HEIGHT, PANELS, WIDTH, fit_window};
-
-const REVEAL_FOCUSED: u32 = WM_APP + 1;
-const SCROLL_AXES: [SCROLLBAR_CONSTANTS; 2] = [SB_HORZ, SB_VERT];
+use super::{FOOTER, FORM_WIDTH, NAV, SAVE, Section, fit_window};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Title,
     Section,
     Body,
-    Caption,
     Hint,
     Combo,
     Edit,
     Check,
     Button,
+    Navigation(Section),
 }
 
 pub(super) struct Control {
     pub handle: HWND,
     pub bounds: [i32; 4],
     pub kind: Kind,
+    pub page: Option<Section>,
+    pub placed: Cell<Option<RECT>>,
+}
+
+pub(super) struct Pages {
+    pub selected: Section,
+    pub heights: [[i32; 2]; 9],
+    pub monitors: super::monitor_editor::Editor,
 }
 
 pub(super) struct Appearance {
     palette: Cell<Palette>,
-    dark: Palette,
-    light: Palette,
     dpi: Cell<u32>,
     font_tokens: Font,
-    fonts: RefCell<[Object; 4]>,
+    fonts: RefCell<[Object; 5]>,
+    section: Cell<Section>,
+    heights: [[i32; 2]; 9],
+    pub(super) monitor_editor: RefCell<super::monitor_editor::Editor>,
+    metrics: crate::ui::Settings,
+    viewport_bounds: Cell<Option<RECT>>,
+    form_bounds: Cell<Option<RECT>>,
+    pub(super) preview: super::preview::Preview,
     edit_brush: RefCell<Object>,
     controls: Vec<Control>,
     viewport: HWND,
     pub(super) form: HWND,
-    offset: Cell<[i32; 2]>,
     card_radius: i32,
     radius: i32,
 }
@@ -71,21 +79,26 @@ impl Appearance {
         palette: Palette,
         dpi: u32,
         controls: Vec<Control>,
-        viewport: HWND,
-        form: HWND,
+        windows: [HWND; 2],
+        pages: Pages,
+        preview: super::preview::Preview,
     ) -> Result<Self> {
         Ok(Self {
             palette: Cell::new(palette),
-            dark: tokens.themes.dark,
-            light: tokens.themes.light,
             dpi: Cell::new(dpi),
             font_tokens: tokens.font.clone(),
             fonts: RefCell::new(fonts(&tokens.font, dpi)?),
             edit_brush: RefCell::new(brush(palette.control)?),
             controls,
-            viewport,
-            form,
-            offset: Cell::new([0; 2]),
+            viewport: windows[0],
+            form: windows[1],
+            section: Cell::new(pages.selected),
+            heights: pages.heights,
+            monitor_editor: RefCell::new(pages.monitors),
+            metrics: tokens.settings,
+            viewport_bounds: Cell::new(None),
+            form_bounds: Cell::new(None),
+            preview,
             card_radius: tokens.menu.row_radius,
             radius: tokens.widget.radius,
         })
@@ -109,8 +122,8 @@ impl Appearance {
             }
         }
         self.caption(hwnd);
-        self.layout(hwnd, &self.fonts.borrow())?;
-        Ok(())
+        self.apply_fonts(&self.fonts.borrow());
+        self.select(hwnd, self.section.get())
     }
 
     pub fn set_palette(&self, hwnd: HWND, palette: Palette) {
@@ -135,10 +148,10 @@ impl Appearance {
                 (DWMWA_CAPTION_COLOR, palette.window),
                 (DWMWA_TEXT_COLOR, palette.text),
             ] {
-                let value = if palette == self.dark || palette == self.light {
-                    colorref(color).0
-                } else {
+                let value = if palette.high_contrast {
                     u32::MAX
+                } else {
+                    colorref(color).0
                 };
                 let _ = DwmSetWindowAttribute(
                     hwnd,
@@ -150,53 +163,75 @@ impl Appearance {
         }
     }
 
-    fn layout(&self, hwnd: HWND, fonts: &[Object; 4]) -> Result<()> {
+    pub fn section(&self) -> Section {
+        self.section.get()
+    }
+
+    pub fn redraw(&self, hwnd: HWND) {
+        // SAFETY: Invalidation uses only live windows on this UI thread.
+        unsafe {
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+    }
+
+    pub fn relayout(&self, hwnd: HWND) {
+        let _ = self.layout(hwnd);
+        self.redraw(hwnd);
+    }
+
+    pub fn dismiss_dropdown(&self) -> bool {
+        // SAFETY: Focus and combo messages are confined to this dialog's UI thread.
+        unsafe {
+            let focus = GetFocus();
+            if self
+                .controls
+                .iter()
+                .any(|control| control.handle == focus && control.kind == Kind::Combo)
+                && SendMessageW(focus, CB_GETDROPPEDSTATE, None, None).0 != 0
+            {
+                SendMessageW(focus, CB_SHOWDROPDOWN, Some(WPARAM(0)), None);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn select(&self, hwnd: HWND, section: Section) -> Result<()> {
+        self.section.set(section);
+        // SAFETY: Visibility updates are confined to the form controls on this thread.
+        unsafe {
+            for control in &self.controls {
+                if let Some(page) = control.page {
+                    let _ = ShowWindow(
+                        control.handle,
+                        if page == section { SW_SHOWNA } else { SW_HIDE },
+                    );
+                } else if GetDlgCtrlID(control.handle) == super::RESET as i32 {
+                    let _ = ShowWindow(
+                        control.handle,
+                        if matches!(section, Section::About) {
+                            SW_HIDE
+                        } else {
+                            SW_SHOWNA
+                        },
+                    );
+                }
+            }
+        }
+        self.layout(hwnd)?;
+        self.redraw(hwnd);
+        Ok(())
+    }
+
+    fn apply_fonts(&self, fonts: &[Object; 5]) {
         let dpi = self.dpi.get();
-        let mut result = Ok(());
         // SAFETY: Each HWND is a live child. Font handles remain owned by the dialog.
         unsafe {
-            let mut client = RECT::default();
-            GetClientRect(hwnd, &mut client)?;
-            let form_height = px(FORM_HEIGHT, dpi);
-            let footer_offset = client.bottom - px(HEIGHT, dpi);
-            let viewport_height = (form_height + footer_offset).max(0);
-            SetWindowPos(
-                self.viewport,
-                None,
-                0,
-                0,
-                client.right,
-                viewport_height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )?;
-            let vertical_width = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
-            let horizontal_height = GetSystemMetricsForDpi(SM_CYHSCROLL, dpi);
-            let [horizontal, vertical] = scrollbars(
-                [client.right, viewport_height],
-                [px(WIDTH, dpi), form_height],
-                [vertical_width, horizontal_height],
-            );
-            let _ = ShowScrollBar(self.viewport, SB_HORZ, horizontal);
-            let _ = ShowScrollBar(self.viewport, SB_VERT, vertical);
-            self.scroll_to(self.offset.get())?;
             for control in &self.controls {
-                let mut rect = scaled(control.bounds, dpi);
-                if control.bounds[1] >= FORM_HEIGHT {
-                    let horizontal_offset = client.right - px(WIDTH, dpi);
-                    if control.kind == Kind::Button {
-                        let _ = OffsetRect(&mut rect, horizontal_offset, footer_offset);
-                    } else {
-                        let _ = OffsetRect(&mut rect, 0, footer_offset);
-                        rect.right = rect
-                            .right
-                            .min(px(396, dpi) + horizontal_offset)
-                            .max(rect.left);
-                    }
-                }
                 let font = match control.kind {
                     Kind::Title => &fonts[0],
                     Kind::Section => &fonts[1],
-                    Kind::Caption | Kind::Hint => &fonts[3],
+                    Kind::Hint => &fonts[3],
                     _ => &fonts[2],
                 };
                 SendMessageW(
@@ -214,168 +249,123 @@ impl Appearance {
                             Some(LPARAM(px(height, dpi) as isize)),
                         );
                     }
-                    rect.bottom = rect.top + px(166, dpi);
+                }
+            }
+        }
+    }
+
+    fn layout(&self, hwnd: HWND) -> Result<()> {
+        let dpi = self.dpi.get();
+        // SAFETY: The dialog and all children belong to this UI thread.
+        unsafe {
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client)?;
+            let navigation = px(self.metrics.navigation_width, dpi);
+            let viewport_height = (client.bottom - px(FOOTER, dpi)).max(0);
+            let viewport_width = (client.right - navigation).max(0);
+            place(
+                self.viewport,
+                RECT {
+                    left: navigation,
+                    top: 0,
+                    right: client.right,
+                    bottom: viewport_height,
+                },
+                &self.viewport_bounds,
+            )?;
+            let section = self.section.get();
+            place(
+                self.form,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: viewport_width,
+                    bottom: viewport_height,
+                },
+                &self.form_bounds,
+            )?;
+            for control in self
+                .controls
+                .iter()
+                .filter(|control| control.page.is_none_or(|page| page == section))
+            {
+                let mut rect = scaled(control.bounds, dpi);
+                if matches!(control.kind, Kind::Navigation(_)) {
+                    rect.right = navigation - px(8, dpi);
+                } else if control.page.is_none() {
+                    let x = if control.bounds[0] < 0 {
+                        client.right
+                    } else {
+                        0
+                    };
+                    let _ = OffsetRect(&mut rect, x, viewport_height);
+                }
+                if control.kind == Kind::Combo {
+                    rect.bottom = rect.top + px(254, dpi);
                 } else if control.kind == Kind::Edit {
                     let _ = InflateRect(&mut rect, -px(8, dpi), -px(5, dpi));
                 }
-                let moved = SetWindowPos(
-                    control.handle,
-                    None,
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                result = result.and(moved);
+                place(control.handle, rect, &control.placed)?;
             }
         }
-        result
+        Ok(())
     }
 
-    fn dpi_changed(&self, hwnd: HWND, dpi: u32, suggested: RECT) {
-        // SAFETY: USER32 supplied this suggested rectangle for the live dialog.
+    fn fit_to_monitor(&self, hwnd: HWND, monitor_dpi: u32, requested: RECT) -> Result<()> {
+        // SAFETY: Monitor information and the requested rectangle belong to the live dialog.
         unsafe {
             let mut monitor = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            let bounds = if GetMonitorInfoW(
-                MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST),
-                &mut monitor,
-            )
-            .as_bool()
-            {
-                fit_window(
-                    monitor.rcWork,
-                    dpi,
-                    Some(POINT {
-                        x: suggested.left,
-                        y: suggested.top,
-                    }),
-                )
-                .unwrap_or(suggested)
-            } else {
-                suggested
-            };
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                bounds.left,
-                bounds.top,
-                bounds.right - bounds.left,
-                bounds.bottom - bounds.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            if let Ok(next) = fonts(&self.font_tokens, dpi) {
-                self.dpi.set(dpi);
-                let _ = self.layout(hwnd, &next);
+            let target = MonitorFromRect(&requested, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(target, &mut monitor).ok()?;
+            let (bounds, layout_dpi) = fit_window(
+                monitor.rcWork,
+                monitor_dpi,
+                Some(POINT {
+                    x: requested.left,
+                    y: requested.top,
+                }),
+                self.metrics.window_size,
+            )?;
+            if self.dpi.get() != layout_dpi {
+                let next = fonts(&self.font_tokens, layout_dpi)?;
+                self.dpi.set(layout_dpi);
+                self.apply_fonts(&next);
                 self.fonts.replace(next);
             }
-            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            let mut current = RECT::default();
+            GetWindowRect(hwnd, &mut current)?;
+            if current != bounds {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+            }
+            self.layout(hwnd)?;
+            self.redraw(hwnd);
+            Ok(())
         }
     }
 
-    fn page(&self) -> Result<[i32; 2]> {
-        let mut client = RECT::default();
-        // SAFETY: The viewport belongs to the dialog and client is writable.
-        unsafe { GetClientRect(self.viewport, &mut client)? };
-        Ok([client.right, client.bottom])
-    }
-
-    fn scroll_to(&self, requested: [i32; 2]) -> Result<()> {
-        let dpi = self.dpi.get();
-        let content = [px(WIDTH, dpi), px(FORM_HEIGHT, dpi)];
-        let page = self.page()?;
-        let offset = std::array::from_fn(|i| requested[i].clamp(0, (content[i] - page[i]).max(0)));
-        // SAFETY: The ranges are copied synchronously and the form is a clipped child of the viewport.
+    pub fn preview_text(&self, dc: HDC, bounds: RECT, palette: Palette, text: &str) {
+        // SAFETY: The caller lends a live DC and Painter restores all selections.
         unsafe {
-            for (i, bar) in SCROLL_AXES.into_iter().enumerate() {
-                SetScrollInfo(
-                    self.viewport,
-                    bar,
-                    &SCROLLINFO {
-                        cbSize: size_of::<SCROLLINFO>() as u32,
-                        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
-                        nMax: content[i] - 1,
-                        nPage: page[i] as u32,
-                        nPos: offset[i],
-                        ..Default::default()
-                    },
-                    true,
+            if let Some(painter) = Painter::new(dc) {
+                painter.text(
+                    self.fonts.borrow()[2].0,
+                    palette.text,
+                    bounds,
+                    text.encode_utf16().collect(),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
-            SetWindowPos(
-                self.form,
-                None,
-                -offset[0],
-                -offset[1],
-                content[0],
-                content[1],
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )?;
-        }
-        self.offset.set(offset);
-        Ok(())
-    }
-
-    fn scroll(&self, axis: usize, code: i32) -> Option<()> {
-        let mut offset = self.offset.get();
-        let line = px(24, self.dpi.get());
-        let page = self.page().ok()?[axis];
-        let target = match SCROLLBAR_COMMAND(code) {
-            SB_LINEUP => offset[axis] - line,
-            SB_LINEDOWN => offset[axis] + line,
-            SB_PAGEUP => offset[axis] - page,
-            SB_PAGEDOWN => offset[axis] + page,
-            SB_TOP => 0,
-            SB_BOTTOM => i32::MAX,
-            SB_THUMBTRACK | SB_THUMBPOSITION => {
-                let mut info = SCROLLINFO {
-                    cbSize: size_of::<SCROLLINFO>() as u32,
-                    fMask: SIF_TRACKPOS,
-                    ..Default::default()
-                };
-                // SAFETY: The viewport is live and thumb information is copied into info.
-                unsafe { GetScrollInfo(self.viewport, SCROLL_AXES[axis], &mut info).ok()? };
-                info.nTrackPos
-            }
-            _ => return None,
-        };
-        offset[axis] = target;
-        self.scroll_to(offset).ok()
-    }
-
-    fn reveal_focused(&self) -> Option<()> {
-        // SAFETY: Read the focus of the current UI thread.
-        let focused = unsafe { GetFocus() };
-        let control = self
-            .controls
-            .iter()
-            .find(|c| c.handle == focused && c.bounds[1] < FORM_HEIGHT)?;
-        let rect = scaled(control.bounds, self.dpi.get());
-        let page = self.page().ok()?;
-        let old = self.offset.get();
-        let offset = [
-            visible_offset(old[0], page[0], rect.left, rect.right),
-            visible_offset(old[1], page[1], rect.top, rect.bottom),
-        ];
-        if offset != old {
-            self.scroll_to(offset).ok()?;
-        }
-        Some(())
-    }
-
-    fn action_text(&self) -> Rgb {
-        let palette = self.palette.get();
-        if palette == self.light {
-            palette.card
-        } else if palette == self.dark {
-            palette.window
-        } else {
-            // SAFETY: GetSysColor reads the live system high-contrast foreground.
-            let raw = unsafe { GetSysColor(COLOR_HIGHLIGHTTEXT) };
-            Rgb(raw as u8, (raw >> 8) as u8, (raw >> 16) as u8)
         }
     }
 
@@ -396,7 +386,7 @@ impl Appearance {
                 return;
             }
             if hwnd != self.form {
-                let y = client.bottom - (px(HEIGHT, dpi) - px(FORM_HEIGHT, dpi));
+                let y = client.bottom - px(FOOTER, dpi);
                 painter.fill(
                     RECT {
                         left: px(16, dpi),
@@ -408,24 +398,30 @@ impl Appearance {
                 );
                 return;
             }
-            for bounds in PANELS {
-                painter.frame(
-                    scaled(bounds, dpi),
-                    palette.card,
-                    palette.border,
-                    px(self.card_radius, dpi),
-                );
+            let section = self.section.get();
+            for (x, height) in [0, FORM_WIDTH]
+                .into_iter()
+                .zip(self.heights[section.index()])
+            {
+                if height > 0 {
+                    painter.frame(
+                        scaled([x + 8, 54, FORM_WIDTH - 12, height - 58], dpi),
+                        palette.card,
+                        palette.border,
+                        px(self.card_radius, dpi),
+                    );
+                }
             }
             let focused = GetFocus();
             for control in self
                 .controls
                 .iter()
-                .filter(|control| control.kind == Kind::Edit)
+                .filter(|control| control.kind == Kind::Edit && control.page == Some(section))
             {
                 let edge = if focused == control.handle {
                     palette.accent
                 } else {
-                    palette.secondary
+                    palette.control_border
                 };
                 painter.frame(
                     scaled(control.bounds, dpi),
@@ -433,6 +429,20 @@ impl Appearance {
                     edge,
                     px(self.radius, dpi),
                 );
+            }
+            if section.has_preview() {
+                let x = super::preview::X;
+                let [width, height] = self.preview.dimensions(self.form, section);
+                let card = scaled([x + 8, 54, width - 12, height - 58], dpi);
+                painter.frame(
+                    card,
+                    palette.card,
+                    palette.border,
+                    px(self.card_radius, dpi),
+                );
+                if RectVisible(dc, &card).as_bool() {
+                    self.preview.paint(self, dc, palette, dpi, [x, 0]);
+                }
             }
         }
     }
@@ -460,11 +470,15 @@ impl Appearance {
             let edge = if focused {
                 palette.accent
             } else {
-                palette.secondary
+                palette.control_border
             };
             let radius = px(self.radius, dpi);
             let body = self.fonts.borrow()[2].0;
-            let mut ink = palette.text;
+            let mut ink = if IsWindowEnabled(hwnd).as_bool() {
+                palette.text
+            } else {
+                palette.secondary
+            };
             let mut flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
             match control.kind {
                 Kind::Combo => {
@@ -510,7 +524,7 @@ impl Appearance {
                     painter.frame(mark, color, edge, px(3, dpi));
                     if marked {
                         painter.line(
-                            self.action_text(),
+                            palette.on_accent,
                             &[
                                 POINT {
                                     x: x + px(3, dpi),
@@ -531,11 +545,11 @@ impl Appearance {
                 }
                 Kind::Button => {
                     painter.fill(bounds, palette.window);
-                    let primary = GetDlgCtrlID(hwnd) == APPLY as i32;
+                    let primary = GetDlgCtrlID(hwnd) == SAVE as i32;
                     let state = SendMessageW(hwnd, BM_GETSTATE, None, None).0;
                     let pressed = state & BST_PUSHED as isize != 0;
                     let fill = if primary {
-                        ink = self.action_text();
+                        ink = palette.on_accent;
                         palette.accent
                     } else if pressed {
                         palette.card
@@ -552,10 +566,49 @@ impl Appearance {
                     painter.frame(bounds, fill, border, radius);
                     flags |= DT_CENTER;
                 }
+                Kind::Navigation(section) => {
+                    let selected = self.section.get() == section;
+                    painter.fill(bounds, palette.window);
+                    let mut row = bounds;
+                    let _ = InflateRect(&mut row, -px(1, dpi), -px(1, dpi));
+                    if selected || focused {
+                        let outline = if focused {
+                            palette.accent
+                        } else {
+                            palette.card
+                        };
+                        painter.frame(row, palette.card, outline, radius);
+                    }
+                    if selected {
+                        painter.frame(
+                            RECT {
+                                left: row.left + px(3, dpi),
+                                right: row.left + px(6, dpi),
+                                top: row.top + px(7, dpi),
+                                bottom: row.bottom - px(7, dpi),
+                            },
+                            palette.accent,
+                            palette.accent,
+                            px(2, dpi),
+                        );
+                    }
+                    let mut icon = label;
+                    icon.left += px(11, dpi);
+                    icon.right = icon.left + px(22, dpi);
+                    painter.text(
+                        self.fonts.borrow()[4].0,
+                        ink,
+                        icon,
+                        section.glyph().encode_utf16().collect(),
+                        flags | DT_CENTER,
+                    );
+                    label.left += px(39, dpi);
+                    label.right -= px(6, dpi);
+                }
                 _ => return,
             }
             painter.text(body, ink, label, text, flags);
-            if focused && control.kind != Kind::Combo {
+            if focused && !matches!(control.kind, Kind::Combo | Kind::Navigation(_)) {
                 let _ = InflateRect(&mut label, -px(2, dpi), -px(3, dpi));
                 let _ = DrawFocusRect(dc, &label);
             }
@@ -572,7 +625,7 @@ impl Appearance {
             let closed = item.itemState.0 & ODS_COMBOBOXEDIT.0 != 0;
             let selected = !closed && item.itemState.0 & ODS_SELECTED.0 != 0;
             let (fill, ink) = if selected {
-                (palette.accent, self.action_text())
+                (palette.accent, palette.on_accent)
             } else {
                 (palette.control, palette.text)
             };
@@ -594,7 +647,7 @@ impl Appearance {
     }
 }
 
-fn fonts(font: &Font, dpi: u32) -> Result<[Object; 4]> {
+fn fonts(font: &Font, dpi: u32) -> Result<[Object; 5]> {
     let make = |(size, weight): (f32, u16)| {
         resolve_font(
             [&font.widget_family, &font.fallback],
@@ -610,6 +663,14 @@ fn fonts(font: &Font, dpi: u32) -> Result<[Object; 4]> {
         make((font.body.0, font.title.1))?,
         make(font.body)?,
         make(font.caption)?,
+        resolve_font(
+            ["Segoe Fluent Icons", "Segoe MDL2 Assets"],
+            16,
+            400,
+            dpi,
+            CLEARTYPE_QUALITY,
+        )?
+        .0,
     ])
 }
 
@@ -632,20 +693,7 @@ fn scaled([x, y, w, h]: [i32; 4], dpi: u32) -> RECT {
     }
 }
 
-fn scrollbars(viewport: [i32; 2], content: [i32; 2], bar: [i32; 2]) -> [bool; 2] {
-    let vertical = content[1] > viewport[1];
-    let horizontal = content[0] > viewport[0] - if vertical { bar[0] } else { 0 };
-    [
-        horizontal,
-        vertical || (horizontal && content[1] > viewport[1] - bar[1]),
-    ]
-}
-
-fn visible_offset(offset: i32, page: i32, start: i32, end: i32) -> i32 {
-    offset.clamp((end - page).min(start), start)
-}
-
-unsafe fn combo_text(hwnd: HWND, index: usize) -> Vec<u16> {
+fn combo_text(hwnd: HWND, index: usize) -> Vec<u16> {
     // SAFETY: The combo owns these strings (CBS_HASSTRINGS). Both messages are synchronous.
     unsafe {
         let length = SendMessageW(hwnd, CB_GETLBTEXTLEN, Some(WPARAM(index)), None).0;
@@ -715,6 +763,10 @@ impl Painter {
         mut text: Vec<u16>,
         flags: DRAW_TEXT_FORMAT,
     ) {
+        // A native combo box can draw its closed field while it has no selection.
+        if text.is_empty() {
+            return;
+        }
         unsafe {
             SelectObject(self.0, font);
             SetBkMode(self.0, TRANSPARENT);
@@ -733,6 +785,34 @@ impl Drop for Painter {
     }
 }
 
+fn place(hwnd: HWND, rect: RECT, cache: &Cell<Option<RECT>>) -> Result<()> {
+    if cache.get() != Some(rect) {
+        // SAFETY: The caller supplies a live child HWND on the dialog's UI thread.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
+        cache.set(Some(rect));
+    }
+    Ok(())
+}
+
+pub(super) fn section_at(hwnd: HWND) -> Option<Section> {
+    // SAFETY: The dialog owns the attached appearance on this UI thread through HWND destruction.
+    unsafe {
+        (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Appearance)
+            .as_ref()
+            .map(Appearance::section)
+    }
+}
+
 pub(super) unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: USER32 provides these handles and synchronous message payloads. The window
     // is destroyed before its appearance, so the attached shared pointer remains valid.
@@ -741,7 +821,7 @@ pub(super) unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             let state = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Appearance).as_ref()?;
             let palette = state.palette.get();
             match msg {
-                DM_GETDEFID => Some(LRESULT(((DC_HASDEFID as usize) << 16 | APPLY) as isize)),
+                DM_GETDEFID => Some(LRESULT(((DC_HASDEFID as usize) << 16 | SAVE) as isize)),
                 WM_ERASEBKGND => Some(LRESULT(1)),
                 WM_PAINT => {
                     let mut paint = PAINTSTRUCT::default();
@@ -763,7 +843,6 @@ pub(super) unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         .kind;
                     let (background, ink) = match kind {
                         Kind::Title => (palette.window, palette.text),
-                        Kind::Caption => (palette.window, palette.secondary),
                         Kind::Hint => (palette.card, palette.secondary),
                         _ => (palette.card, palette.text),
                     };
@@ -781,34 +860,58 @@ pub(super) unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 }
                 WM_DRAWITEM => {
                     let item = (lp.0 as *const DRAWITEMSTRUCT).as_ref()?;
-                    if item.CtlType != ODT_COMBOBOX {
-                        return None;
+                    match item.CtlType {
+                        ODT_COMBOBOX => state.draw_combo_item(item),
+                        ODT_BUTTON => {
+                            let control = state.controls.iter().find(|control| {
+                                control.handle == item.hwndItem
+                                    && matches!(control.kind, Kind::Navigation(_))
+                            })?;
+                            state.draw_control(control, item.hDC, item.rcItem);
+                        }
+                        _ => return None,
                     }
-                    state.draw_combo_item(item);
                     Some(LRESULT(1))
                 }
-                WM_DPICHANGED => {
-                    state.dpi_changed(
+                WM_COMMAND if (NAV..=NAV + Section::About.index()).contains(&(wp.0 & 0xffff)) => {
+                    let section = Section::from_index((wp.0 & 0xffff) - NAV)?;
+                    let _ = state.select(hwnd, section);
+                    Some(LRESULT(0))
+                }
+                WM_DPICHANGED if hwnd != state.viewport && hwnd != state.form => {
+                    let _ = state.fit_to_monitor(
                         hwnd,
                         (wp.0 & 0xffff) as u32,
                         *(lp.0 as *const RECT).as_ref()?,
                     );
                     Some(LRESULT(0))
                 }
-                WM_HSCROLL | WM_VSCROLL if hwnd == state.viewport => {
-                    let _ = state.scroll(usize::from(msg == WM_VSCROLL), (wp.0 & 0xffff) as i32);
+                WM_EXITSIZEMOVE | WM_DISPLAYCHANGE
+                    if hwnd != state.viewport && hwnd != state.form =>
+                {
+                    let mut bounds = RECT::default();
+                    if GetWindowRect(hwnd, &mut bounds).is_ok() {
+                        let _ = state.fit_to_monitor(hwnd, GetDpiForWindow(hwnd), bounds);
+                    }
                     Some(LRESULT(0))
                 }
-                WM_MOUSEWHEEL => {
-                    let mut offset = state.offset.get();
-                    let delta = (wp.0 >> 16) as i16 as i32;
-                    offset[1] -= delta * px(48, state.dpi.get()) / WHEEL_DELTA as i32;
-                    let _ = state.scroll_to(offset);
-                    Some(LRESULT(0))
-                }
-                REVEAL_FOCUSED => {
-                    let _ = state.reveal_focused();
-                    Some(LRESULT(0))
+                WM_COMMAND if hwnd == state.form => {
+                    let code = (wp.0 >> 16) as u32;
+                    let id = wp.0 & 0xffff;
+                    if matches!(code, BN_CLICKED | CBN_SELCHANGE)
+                        && (super::monitor_editor::MODE..=super::monitor_editor::FALLBACK)
+                            .contains(&id)
+                        && let Ok(mut editor) = state.monitor_editor.try_borrow_mut()
+                    {
+                        editor.command(id);
+                    }
+                    if matches!(code, BN_CLICKED | CBN_SELCHANGE | EN_CHANGE) {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    if matches!(code, EN_SETFOCUS | EN_KILLFOCUS) {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    None
                 }
                 WM_COMMAND if matches!((wp.0 >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -870,14 +973,6 @@ unsafe extern "system" fn control_proc(
             }
         }
         let value = DefSubclassProc(hwnd, msg, wp, lp);
-        if msg == WM_SETFOCUS {
-            let _ = PostMessageW(
-                Some(HWND(parent as *mut _)),
-                REVEAL_FOCUSED,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
         if matches!(
             msg,
             WM_SETFOCUS
@@ -899,25 +994,9 @@ mod tests {
     use super::*;
     use crate::{
         config::Config,
-        platform::settings::{Dialog, HEIGHT, MODE, NOTIFICATIONS, THEME},
+        platform::settings::{Dialog, MODE, NOTIFICATIONS, THEME, WindowState},
     };
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-
-    #[test]
-    fn compact_settings_scroll_only_on_the_axes_that_need_it() {
-        assert_eq!(
-            scrollbars([1240, 838], [1240, 838], [34, 34]),
-            [false, false]
-        );
-        assert_eq!(scrollbars([1240, 640], [1240, 838], [34, 34]), [true, true]);
-        assert_eq!(
-            scrollbars([1280, 640], [1240, 838], [34, 34]),
-            [false, true]
-        );
-        assert_eq!(visible_offset(0, 606, 682, 780), 174);
-        assert_eq!(visible_offset(174, 606, 40, 100), 40);
-        assert_eq!(visible_offset(40, 606, 200, 300), 40);
-    }
 
     #[test]
     #[ignore = "requires the interactive Windows desktop"]
@@ -928,9 +1007,10 @@ mod tests {
             HWND::default(),
             &config,
             None,
-            None,
+            WindowState::default(),
             &tokens,
             tokens.themes.light,
+            false,
         )
         .unwrap();
         let hwnd = dialog.hwnd();
@@ -938,15 +1018,21 @@ mod tests {
         unsafe {
             let mode = GetDlgItem(Some(dialog.appearance.form), MODE as i32).unwrap();
             let check = GetDlgItem(Some(dialog.appearance.form), NOTIFICATIONS as i32).unwrap();
-            let save = GetDlgItem(Some(hwnd), APPLY as i32).unwrap();
+            let save = GetDlgItem(Some(hwnd), SAVE as i32).unwrap();
             let theme = GetDlgItem(Some(dialog.appearance.form), THEME as i32).unwrap();
+            dialog.appearance.select(hwnd, Section::Appearance).unwrap();
             let mut tab = save;
             let reaches_form = (0..dialog.appearance.controls.len()).any(|_| {
                 tab = GetNextDlgTabItem(hwnd, Some(tab), false).unwrap();
                 tab == theme
             });
             assert!(reaches_form);
+            dialog
+                .appearance
+                .select(hwnd, Section::Notifications)
+                .unwrap();
             SendMessageW(check, BM_CLICK, None, None);
+            dialog.appearance.select(hwnd, Section::Appearance).unwrap();
             assert_ne!(
                 dialog.read(&config).unwrap().general.notifications,
                 config.general.notifications
@@ -956,10 +1042,16 @@ mod tests {
                 dialog.read(&config).unwrap().ui.mode,
                 crate::config::Mode::Tray
             );
+            assert!(IsWindowVisible(mode).as_bool());
+            assert!(IsWindowVisible(theme).as_bool());
+            dialog.reset_section(Section::Appearance.index(), &config.ui.locale);
+            let draft = dialog.read(&config).unwrap();
+            assert_eq!(draft.ui.mode, config.ui.mode);
+            assert_ne!(draft.general.notifications, config.general.notifications);
             let _ = ShowWindow(hwnd, SW_HIDE);
 
             for dpi in [96, 120, 144, 192] {
-                let mut rect = scaled([0, 0, WIDTH, HEIGHT], dpi);
+                let mut rect = scaled([0, 0, 900, 640], dpi);
                 AdjustWindowRectExForDpi(
                     &mut rect,
                     WS_CAPTION | WS_SYSMENU,
@@ -993,49 +1085,55 @@ mod tests {
                     let (size, weight) = match control.kind {
                         Kind::Title => (16, 600),
                         Kind::Section => (13, 600),
-                        Kind::Caption | Kind::Hint => (11, 400),
+                        Kind::Hint => (11, 400),
                         _ => (13, 400),
                     };
                     assert_eq!(
                         (log.lfHeight, log.lfWeight, log.lfQuality),
-                        (-px(size, dpi), weight, CLEARTYPE_QUALITY)
+                        (
+                            -px(size, dialog.appearance.dpi.get()),
+                            weight,
+                            CLEARTYPE_QUALITY
+                        )
                     );
                 }
             }
 
-            SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                1024,
-                720,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-            .unwrap();
             let appearance = &dialog.appearance;
-            appearance.layout(hwnd, &appearance.fonts.borrow()).unwrap();
-            let mut footer = RECT::default();
-            GetWindowRect(save, &mut footer).unwrap();
-            let mut viewport = RECT::default();
-            GetWindowRect(appearance.viewport, &mut viewport).unwrap();
-            assert!(footer.top >= viewport.bottom);
-            assert!(appearance.page().unwrap()[1] < px(FORM_HEIGHT, 192));
-            let style = GetWindowLongPtrW(appearance.viewport, GWL_STYLE) as u32;
             assert_eq!(
-                style & (WS_VSCROLL | WS_HSCROLL).0,
-                (WS_VSCROLL | WS_HSCROLL).0
+                GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0,
+                0
             );
-            SendMessageW(
-                appearance.viewport,
-                WM_VSCROLL,
-                Some(WPARAM(SB_BOTTOM.0 as usize)),
-                None,
-            );
-            let mut scrolled_footer = RECT::default();
-            GetWindowRect(save, &mut scrolled_footer).unwrap();
-            assert!(appearance.offset.get()[1] > 0);
-            assert_eq!(footer, scrolled_footer);
+            for section in Section::ALL {
+                appearance.select(hwnd, section).unwrap();
+                let mut pane = RECT::default();
+                GetWindowRect(appearance.form, &mut pane).unwrap();
+                let dpi = appearance.dpi.get();
+                let style = GetWindowLongPtrW(appearance.viewport, GWL_STYLE) as u32;
+                assert_eq!(style & (WS_HSCROLL | WS_VSCROLL).0, 0);
+                for control in appearance
+                    .controls
+                    .iter()
+                    .filter(|control| control.page == Some(section))
+                {
+                    let [x, y, width, height] = control.bounds;
+                    assert!(px(x + width, dpi) <= pane.right - pane.left);
+                    assert!(px(y + height, dpi) <= pane.bottom - pane.top);
+                }
+                if section == Section::Dashboard {
+                    let full = GetDlgItem(
+                        Some(appearance.form),
+                        (super::super::preview::FULL + section.index()) as i32,
+                    )
+                    .unwrap();
+                    SendMessageW(full, BM_SETCHECK, Some(WPARAM(1)), None);
+                }
+                if section.has_preview() {
+                    let [width, height] = appearance.preview.dimensions(appearance.form, section);
+                    assert!(px(FORM_WIDTH + width, dpi) <= pane.right - pane.left);
+                    assert!(px(height, dpi) <= pane.bottom - pane.top);
+                }
+            }
 
             let screen = GetDC(None);
             assert!(!screen.is_invalid());
@@ -1045,10 +1143,23 @@ mod tests {
             let previous = SelectObject(dc, bitmap.0);
             assert!(!previous.is_invalid());
             for palette in [tokens.themes.light, tokens.themes.dark] {
-                dialog.set_palette(palette);
+                dialog.set_palette(palette, false);
                 SendMessageW(save, WM_PRINTCLIENT, Some(WPARAM(dc.0 as usize)), None);
                 assert_eq!(GetPixel(dc, 10, 10), colorref(palette.accent));
                 SendMessageW(mode, WM_PRINTCLIENT, Some(WPARAM(dc.0 as usize)), None);
+                assert_eq!(GetPixel(dc, 10, 10), colorref(palette.control));
+                appearance.draw_combo_item(&DRAWITEMSTRUCT {
+                    hDC: dc,
+                    hwndItem: theme,
+                    itemID: u32::MAX,
+                    itemState: ODS_COMBOBOXEDIT,
+                    rcItem: RECT {
+                        right: 120,
+                        bottom: 24,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
                 assert_eq!(GetPixel(dc, 10, 10), colorref(palette.control));
             }
             SelectObject(dc, previous);

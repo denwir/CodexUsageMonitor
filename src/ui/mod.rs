@@ -1,56 +1,18 @@
-use serde::{Deserialize, Deserializer, de::Error};
+pub(crate) mod dashboard;
+mod theme;
+pub(crate) mod widget_layout;
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
 
 use crate::{
-    config::WidgetPosition,
+    config::{WidgetPosition, WidgetStyle},
     domain::usage::{LimitBand, RemainingPercent, Thresholds},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Rgb(pub u8, pub u8, pub u8);
-
-impl<'de> Deserialize<'de> for Rgb {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        let hex = raw.strip_prefix('#').filter(|hex| hex.len() == 6);
-        let value = hex
-            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-            .ok_or_else(|| D::Error::custom("expected #RRGGBB"))?;
-        Ok(Self((value >> 16) as u8, (value >> 8) as u8, value as u8))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-pub(crate) struct Palette {
-    pub window: Rgb,
-    pub card: Rgb,
-    pub control: Rgb,
-    pub border: Rgb,
-    pub text: Rgb,
-    pub secondary: Rgb,
-    pub track: Rgb,
-    pub healthy: Rgb,
-    pub warning: Rgb,
-    pub critical: Rgb,
-    pub unknown: Rgb,
-    pub accent: Rgb,
-}
-
-impl Palette {
-    pub fn band(self, band: LimitBand) -> Rgb {
-        match band {
-            LimitBand::Unknown => self.unknown,
-            LimitBand::Exhausted | LimitBand::Critical => self.critical,
-            LimitBand::Warning => self.warning,
-            LimitBand::Healthy => self.healthy,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-pub(crate) struct Themes {
-    pub light: Palette,
-    pub dark: Palette,
-}
+use theme::{AccentPalettes, Themes};
+pub(crate) use theme::{Palette, ResolvedTheme, Rgb, contrast};
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct Font {
@@ -70,44 +32,23 @@ pub(crate) struct Font {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Popup {
-    pub width: i32,
-    pub height: i32,
-    pub expanded_width: i32,
-    pub expanded_height: i32,
-    pub card_gap: f32,
-    pub chart_height: f32,
-    pub radius: i32,
-    pub padding: i32,
-    pub ring_diameter: f32,
-    pub ring_stroke: f32,
-}
-
-impl Popup {
-    pub fn expanded_fits(&self, work: Rect, dpi: u32) -> bool {
-        px(self.expanded_width, dpi) <= work.width()
-            && px(self.expanded_height, dpi) <= work.height()
-    }
-
-    pub fn size(&self, expanded: bool) -> (i32, i32) {
-        if expanded {
-            (self.expanded_width, self.expanded_height)
-        } else {
-            (self.width, self.height)
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct Widget {
-    pub width: i32,
-    pub height: i32,
-    pub track_width: i32,
+    sizes: BTreeMap<WidgetStyle, [(i32, i32); 3]>,
     pub track_height: i32,
+    pub small_track_height: i32,
+    pub ring_stroke: f64,
+    pub compact_value_sizes: [f32; 3],
+    pub detail_size: f32,
     pub radius: i32,
     pub hover_opacity: f64,
     pub pressed_opacity: f64,
+}
+
+impl Widget {
+    #[cfg(test)]
+    pub fn dual_bar_size(&self) -> (i32, i32) {
+        self.sizes[&WidgetStyle::DualBar][1]
+    }
 }
 
 #[derive(Deserialize)]
@@ -160,16 +101,50 @@ pub(crate) struct MenuColors {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tokens {
     pub themes: Themes,
+    pub accents: AccentPalettes,
     pub font: Font,
-    pub popup: Popup,
+    pub dashboard: dashboard::Dashboard,
     pub widget: Widget,
     pub menu: Menu,
     pub context_menu: ContextMenu,
+    pub borders: Borders,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub settings: Settings,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct Settings {
+    pub window_size: [i32; 2],
+    pub navigation_width: i32,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Borders {
+    pub line: i32,
+    pub focus: i32,
 }
 
 impl Tokens {
     pub fn load() -> Result<Self, serde_json::Error> {
-        serde_json::from_str(include_str!("../../design/tokens.json"))
+        use serde::de::Error;
+
+        let mut tokens: Self = serde_json::from_str(include_str!("../../design/tokens.json"))?;
+        if tokens.widget.sizes.len() != 5
+            || tokens.widget.sizes.values().any(|sizes| {
+                sizes
+                    .iter()
+                    .any(|&(width, height)| width <= 0 || height <= 0)
+                    || sizes
+                        .windows(2)
+                        .any(|s| s[0].0 >= s[1].0 || s[0].1 > s[1].1)
+            })
+        {
+            return Err(serde_json::Error::custom("invalid widget size matrix"));
+        }
+        tokens.themes.dark.dark = true;
+        Ok(tokens)
     }
 }
 
@@ -216,7 +191,7 @@ pub(crate) fn px(dip: i32, dpi: u32) -> i32 {
 }
 
 pub(crate) fn place_widget(
-    widget: &Widget,
+    size: (i32, i32),
     dpi: u32,
     bar: Rect,
     group: Rect,
@@ -227,8 +202,8 @@ pub(crate) fn place_widget(
     if dpi == 0 || !bar.contains(group) || !bar.contains(tray) {
         return None;
     }
-    let width = px(widget.width, dpi);
-    let height = px(widget.height, dpi);
+    let (width, height) = size;
+    let (width, height) = (px(width, dpi), px(height, dpi));
     let gap = px(8, dpi);
     let top = bar.top + (bar.height() - height) / 2;
     let fits = |left| {
@@ -344,6 +319,11 @@ pub(crate) fn icon_pixels(
     {
         let band = thresholds.classify(value);
         let color = palette.band(band);
+        for x in left..left + width.min(edge * palette.limit_mark(band)) {
+            for y in top.saturating_sub(edge)..top {
+                pixel(x, y, color);
+            }
+        }
         let Some(value) = value else {
             for y in size / 2..size / 2 + edge {
                 for x in left..left + width {
@@ -378,6 +358,130 @@ pub(crate) fn icon_pixels(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{AppearanceConfig, ColorMode, ColorScheme, Theme};
+
+    #[test]
+    fn design_theme_resolves_each_scheme_and_preserves_contrast() {
+        let tokens = Tokens::load().unwrap();
+        let mut light_accents = Vec::new();
+        let mut dark_accents = Vec::new();
+        for color_scheme in [
+            ColorScheme::Classic,
+            ColorScheme::Fluent,
+            ColorScheme::Emerald,
+            ColorScheme::Aurora,
+            ColorScheme::Violet,
+            ColorScheme::Graphite,
+        ] {
+            for dark in [false, true] {
+                for color_mode in [
+                    ColorMode::Semantic,
+                    ColorMode::Accent,
+                    ColorMode::Monochrome,
+                ] {
+                    let result = tokens.accents.resolve(
+                        &tokens.themes,
+                        Theme::System,
+                        AppearanceConfig {
+                            color_scheme,
+                            color_mode,
+                        },
+                        dark,
+                        None,
+                    );
+                    let colors = result.palette;
+                    assert_eq!(colors.dark, dark);
+                    assert_eq!(result.alternative.unwrap().dark, !dark);
+                    for background in [colors.window, colors.card, colors.control] {
+                        for text in [colors.text, colors.secondary, colors.stale, colors.accent] {
+                            assert!(contrast(text, background) >= 4.5);
+                        }
+                        for graphic in [
+                            colors.control_border,
+                            colors.healthy,
+                            colors.warning,
+                            colors.critical,
+                            colors.exhausted,
+                            colors.unknown,
+                        ] {
+                            assert!(contrast(graphic, background) >= 3.0);
+                        }
+                    }
+                    assert!(contrast(colors.on_accent, colors.accent) >= 4.5);
+                    assert_eq!(
+                        colors.limit_mark(LimitBand::Critical),
+                        if color_mode == ColorMode::Monochrome {
+                            2
+                        } else {
+                            0
+                        }
+                    );
+                    match color_mode {
+                        ColorMode::Semantic => {
+                            let accents = if dark {
+                                &mut dark_accents
+                            } else {
+                                &mut light_accents
+                            };
+                            assert!(!accents.contains(&colors.accent));
+                            accents.push(colors.accent);
+                        }
+                        ColorMode::Accent => {
+                            assert_eq!(colors.healthy, colors.accent);
+                            assert_ne!(colors.warning, colors.accent);
+                        }
+                        ColorMode::Monochrome => {
+                            assert_eq!(colors.healthy, colors.text);
+                            assert_eq!(colors.critical, colors.text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn system_high_contrast_takes_precedence_and_disables_palette_fallback() {
+        let tokens = Tokens::load().unwrap();
+        let system = Palette {
+            high_contrast: true,
+            indicate_without_color: true,
+            accent: Rgb(50, 180, 90),
+            ..tokens.themes.dark
+        };
+        let appearance = AppearanceConfig {
+            color_scheme: ColorScheme::Violet,
+            color_mode: ColorMode::Accent,
+        };
+        let colors =
+            tokens
+                .accents
+                .resolve(&tokens.themes, Theme::Light, appearance, true, Some(system));
+        assert_eq!(colors.palette, system);
+        assert!(colors.alternative.is_none());
+        assert_eq!(colors.palette.limit_mark(LimitBand::Warning), 1);
+        assert!(
+            !tokens
+                .accents
+                .resolve(&tokens.themes, Theme::Light, appearance, true, None)
+                .palette
+                .dark
+        );
+    }
+
+    #[test]
+    fn widget_sizes_match_the_approved_matrix() {
+        let tokens = Tokens::load().unwrap();
+        for (style, dimensions) in [
+            (WidgetStyle::DualBar, [(104, 32), (124, 40), (152, 40)]),
+            (WidgetStyle::DualRing, [(92, 32), (112, 40), (144, 40)]),
+            (WidgetStyle::Minimal, [(88, 32), (104, 40), (128, 40)]),
+            (WidgetStyle::Extended, [(144, 32), (180, 40), (212, 40)]),
+            (WidgetStyle::TrendBar, [(120, 32), (148, 40), (184, 40)]),
+        ] {
+            assert_eq!(tokens.widget.sizes[&style], dimensions);
+        }
+    }
 
     #[test]
     fn widget_fits_only_a_verified_gap_and_respects_obstacles() {
@@ -402,13 +506,15 @@ mod tests {
                 right: 0,
                 bottom: bar.bottom,
             };
-            let region = place_widget(&widget, dpi, bar, group, tray, &[], None).unwrap();
+            let region =
+                place_widget(widget.dual_bar_size(), dpi, bar, group, tray, &[], None).unwrap();
             assert_eq!((region.right, region.height()), (boundary, px(40, dpi)));
             let overlap = Rect {
                 left: boundary - 1,
                 ..tray
             };
-            let fallback = place_widget(&widget, dpi, bar, group, overlap, &[], None).unwrap();
+            let fallback =
+                place_widget(widget.dual_bar_size(), dpi, bar, group, overlap, &[], None).unwrap();
             assert_eq!(fallback.right, group.left - px(8, dpi));
             let search = Rect {
                 left: group.left - px(40, dpi),
@@ -421,7 +527,7 @@ mod tests {
                 ..group
             };
             let fallback = place_widget(
-                &widget,
+                widget.dual_bar_size(),
                 dpi,
                 bar,
                 group,
@@ -437,7 +543,7 @@ mod tests {
             };
             assert_eq!(
                 place_widget(
-                    &widget,
+                    widget.dual_bar_size(),
                     dpi,
                     bar,
                     group,
@@ -447,7 +553,10 @@ mod tests {
                 ),
                 None
             );
-            assert_eq!(place_widget(&widget, dpi, bar, bar, tray, &[], None), None);
+            assert_eq!(
+                place_widget(widget.dual_bar_size(), dpi, bar, bar, tray, &[], None),
+                None
+            );
         }
         assert_eq!(fill_length(52, None), 0);
         assert_eq!(fill_length(52, RemainingPercent::new(0.0)), 0);
@@ -475,7 +584,7 @@ mod tests {
             (WidgetPosition::Beside, 658),
         ] {
             let placement = place_widget(
-                &tokens.widget,
+                tokens.widget.dual_bar_size(),
                 96,
                 bar,
                 group,
@@ -489,7 +598,7 @@ mod tests {
         let start = [span(0, 48)];
         assert_eq!(
             place_widget(
-                &tokens.widget,
+                tokens.widget.dual_bar_size(),
                 96,
                 bar,
                 left_group,
@@ -501,7 +610,7 @@ mod tests {
         );
         assert_eq!(
             place_widget(
-                &tokens.widget,
+                tokens.widget.dual_bar_size(),
                 96,
                 bar,
                 left_group,
@@ -517,7 +626,7 @@ mod tests {
         let neighbor = [span(656, 755)];
         assert_eq!(
             place_widget(
-                &tokens.widget,
+                tokens.widget.dual_bar_size(),
                 96,
                 bar,
                 group,
@@ -532,7 +641,7 @@ mod tests {
         for position in [WidgetPosition::Beside, WidgetPosition::Right] {
             assert_eq!(
                 place_widget(
-                    &tokens.widget,
+                    tokens.widget.dual_bar_size(),
                     96,
                     bar,
                     group,
@@ -566,11 +675,13 @@ mod tests {
             (144, 510, 498),
             (192, 680, 664),
         ] {
+            let (compact_width, compact_height) =
+                tokens.dashboard.size(crate::config::DashboardMode::Compact);
             let placed = place_popup(
                 tray,
                 work,
-                px(tokens.popup.width, dpi),
-                px(tokens.popup.height, dpi),
+                px(compact_width, dpi),
+                px(compact_height, dpi),
                 px(8, dpi),
             );
             assert_eq!(

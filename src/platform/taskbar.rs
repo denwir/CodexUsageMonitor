@@ -1,6 +1,10 @@
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::thread;
 use std::time::Instant;
+use std::{
+    mem::size_of,
+    panic::{AssertUnwindSafe, catch_unwind},
+    thread,
+};
 
 use windows::{
     Win32::{
@@ -14,15 +18,50 @@ use windows::{
         },
         UI::{Accessibility::*, HiDpi::GetDpiForWindow, Shell::*, WindowsAndMessaging::*},
     },
-    core::{BSTR, w},
+    core::{BOOL, BSTR, w},
 };
 
-use super::{Apartment, CLASS, WIDGET_DIRTY, WIDGET_FOREGROUND, as_rect};
+use super::{
+    Apartment, CLASS, WIDGET_DIRTY, WIDGET_FOREGROUND, as_rect,
+    monitors::{self, Display},
+};
 use crate::ui::Rect;
 
 pub(super) const TASKBAR_CLASS: windows::core::PCWSTR = w!("Shell_TrayWnd");
 
+const SECONDARY_CLASS: windows::core::PCWSTR = w!("Shell_SecondaryTrayWnd");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Taskbar {
+    pub handle: usize,
+    pid: u32,
+}
+
+impl Taskbar {
+    pub fn hwnd(self) -> HWND {
+        HWND(self.handle as *mut _)
+    }
+
+    pub fn current(self, bar: Rect) -> bool {
+        // SAFETY: Validate the window identity and bounds again before using the shell HWND.
+        unsafe {
+            let hwnd = self.hwnd();
+            let mut pid = 0;
+            let mut actual = RECT::default();
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid == self.pid
+                && IsWindowVisible(hwnd).as_bool()
+                && GetWindowRect(hwnd, &mut actual).is_ok()
+                && as_rect(actual) == bar
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Geometry {
+    pub taskbar: Taskbar,
+    pub screen: Rect,
+    pub primary: bool,
     pub bar: Rect,
     pub group: Rect,
     pub tray: Rect,
@@ -30,24 +69,77 @@ pub(super) struct Geometry {
     pub dpi: u32,
 }
 
+impl Geometry {
+    pub fn can_show(&self) -> bool {
+        self.taskbar.current(self.bar) && shell_allows_overlay(self.screen)
+    }
+
+    pub fn child_moved_outside(&self, child: HWND, footprint: Rect) -> bool {
+        if child.is_invalid() || !self.taskbar.current(self.bar) {
+            return false;
+        }
+        // SAFETY: Verify the live child's root before reading its new screen rectangle.
+        let taskbar = self.taskbar.hwnd();
+        if child == taskbar || unsafe { GetAncestor(child, GA_ROOT) } != taskbar {
+            return false;
+        }
+        window_rect(child).is_some_and(|bounds| {
+            bounds.width() > 0 && bounds.height() > 0 && !bounds.intersects(footprint)
+        })
+    }
+}
+
+pub(super) struct MonitorScan {
+    pub display: Display,
+    pub geometry: Option<Geometry>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ScanRequest {
+    pub generation: u64,
+    pub discover: bool,
+    pub secondary: bool,
+}
+
+pub(super) struct Scan {
+    pub generation: u64,
+    pub started: Instant,
+    pub displays: Vec<MonitorScan>,
+}
+
 pub(super) struct Scanner {
-    requests: SyncSender<()>,
-    results: Receiver<(Instant, Option<Geometry>)>,
+    requests: SyncSender<ScanRequest>,
+    results: Receiver<Scan>,
 }
 
 impl Scanner {
     pub fn start() -> Option<Self> {
-        let (requests, receive) = mpsc::sync_channel(1);
+        let (requests, receive) = mpsc::sync_channel::<ScanRequest>(1);
         let (publish, results) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("taskbar-uia".into())
             .spawn(move || {
-                if let Some((_apartment, automation)) = automation() {
-                    while receive.recv().is_ok() {
-                        let started = Instant::now();
-                        if publish.send((started, scan(&automation))).is_err() {
-                            break;
-                        }
+                let automation = automation();
+                let mut topology = Vec::new();
+                while let Ok(request) = receive.recv() {
+                    let started = Instant::now();
+                    if request.discover || topology.is_empty() {
+                        topology = monitors::discover();
+                    }
+                    let displays = scan_displays(
+                        &topology,
+                        request.secondary,
+                        automation.as_ref().map(|(_, uia)| uia),
+                    );
+                    if publish
+                        .send(Scan {
+                            generation: request.generation,
+                            started,
+                            displays,
+                        })
+                        .is_err()
+                    {
+                        break;
                     }
                 }
             })
@@ -55,12 +147,115 @@ impl Scanner {
         Some(Self { requests, results })
     }
 
-    pub fn request(&self) -> bool {
-        self.requests.try_send(()).is_ok()
+    pub fn request(&self, request: ScanRequest) -> bool {
+        self.requests.try_send(request).is_ok()
     }
 
-    pub fn result(&self) -> Result<(Instant, Option<Geometry>), TryRecvError> {
+    pub fn result(&self) -> Result<Scan, TryRecvError> {
         self.results.try_recv()
+    }
+}
+
+fn scan_displays(
+    topology: &[Display],
+    secondary: bool,
+    automation: Option<&IUIAutomation>,
+) -> Vec<MonitorScan> {
+    let primary = primary_taskbar();
+    let candidates = if secondary {
+        secondary_taskbars()
+    } else {
+        Vec::new()
+    };
+    topology
+        .iter()
+        .map(|display| {
+            let geometry = primary
+                .zip(automation)
+                .and_then(|((hwnd, pid), automation)| {
+                    if display.primary {
+                        let taskbar = Taskbar {
+                            handle: hwnd.0 as usize,
+                            pid,
+                        };
+                        return scan(automation, display, taskbar);
+                    }
+                    let mut found = candidates.iter().filter_map(|&candidate| {
+                        let bar = window_rect(candidate)?;
+                        if display.screen.contains(bar) {
+                            let mut candidate_pid = 0;
+                            // SAFETY: This reads the owner PID of an enumerated top-level candidate.
+                            unsafe {
+                                GetWindowThreadProcessId(candidate, Some(&mut candidate_pid));
+                            }
+                            (candidate_pid == pid).then_some(Taskbar {
+                                handle: candidate.0 as usize,
+                                pid,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    let unique = found.next().filter(|_| found.next().is_none())?;
+                    scan(automation, display, unique)
+                });
+            MonitorScan {
+                display: display.clone(),
+                geometry,
+            }
+        })
+        .collect()
+}
+
+fn primary_taskbar() -> Option<(HWND, u32)> {
+    // SAFETY: The PID output and standard shell class name are valid for these read-only calls.
+    unsafe {
+        let hwnd = FindWindowW(TASKBAR_CLASS, None).ok()?;
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (pid != 0).then_some((hwnd, pid))
+    }
+}
+
+fn window_rect(hwnd: HWND) -> Option<Rect> {
+    let mut bounds = RECT::default();
+    // SAFETY: USER32 writes only to the initialized bounds.
+    unsafe { GetWindowRect(hwnd, &mut bounds).ok()? };
+    Some(as_rect(bounds))
+}
+
+fn secondary_taskbars() -> Vec<HWND> {
+    let mut windows = Vec::new();
+    // SAFETY: EnumWindows calls synchronously with a live vector on this thread.
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_secondary),
+            LPARAM((&mut windows as *mut Vec<HWND>) as isize),
+        );
+    }
+    windows
+}
+
+unsafe extern "system" fn collect_secondary(hwnd: HWND, context: LPARAM) -> BOOL {
+    BOOL::from(
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: HWND and the vector context belong to this enumeration.
+            unsafe {
+                if class_is(hwnd, SECONDARY_CLASS) {
+                    (&mut *(context.0 as *mut Vec<HWND>)).push(hwnd);
+                }
+            }
+        }))
+        .is_ok(),
+    )
+}
+
+fn class_is(hwnd: HWND, class: windows::core::PCWSTR) -> bool {
+    let mut name = [0; 64];
+    // SAFETY: Both are valid UTF-16 buffers; class points to a static class literal.
+    unsafe {
+        let count = GetClassNameW(hwnd, &mut name) as usize;
+        count != 0 && name[..count] == *class.as_wide()
     }
 }
 
@@ -75,43 +270,12 @@ fn automation() -> Option<(Apartment, IUIAutomation)> {
     }
 }
 
-fn scan(automation: &IUIAutomation) -> Option<Geometry> {
+fn scan(automation: &IUIAutomation, display: &Display, taskbar: Taskbar) -> Option<Geometry> {
     // SAFETY: No pointers cross threads. Native geometry is copied before sending a snapshot.
     unsafe {
-        let hwnd = FindWindowW(TASKBAR_CLASS, None).ok()?;
-        if !shell_allows_overlay() || !IsWindowVisible(hwnd).as_bool() {
-            return None;
-        }
-        let mut appbar = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            ..Default::default()
-        };
-        if SHAppBarMessage(ABM_GETTASKBARPOS, &mut appbar) == 0
-            || SHAppBarMessage(ABM_GETSTATE, &mut appbar) & ABS_AUTOHIDE as usize != 0
-        {
-            return None;
-        }
-        let bar = as_rect(appbar.rc);
-        let mut actual = RECT::default();
-        GetWindowRect(hwnd, &mut actual).ok()?;
-        if as_rect(actual) != bar {
-            return None;
-        }
-        let mut monitor = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(
-            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-            &mut monitor,
-        )
-        .ok()
-        .ok()?;
-        if monitor.rcWork.bottom != bar.top
-            || monitor.rcMonitor.bottom != bar.bottom
-            || monitor.rcMonitor.left != bar.left
-            || monitor.rcMonitor.right != bar.right
-        {
+        let hwnd = taskbar.hwnd();
+        let bar = window_rect(hwnd)?;
+        if !eligible(display, taskbar, bar) {
             return None;
         }
         let root = automation.ElementFromHandle(hwnd).ok()?;
@@ -147,11 +311,21 @@ fn scan(automation: &IUIAutomation) -> Option<Geometry> {
                 continue;
             }
             let bounds = as_rect(node.CachedBoundingRectangle().ok()?);
+            let role = node.CachedControlType().ok()?;
             if bounds.width() <= 0 || bounds.height() <= 0 || !bar.intersects(bounds) {
+                if !display.primary
+                    && [
+                        UIA_ButtonControlTypeId,
+                        UIA_ListItemControlTypeId,
+                        UIA_MenuItemControlTypeId,
+                    ]
+                    .contains(&role)
+                {
+                    return None;
+                }
                 continue;
             }
             let class = node.CachedClassName().ok()?;
-            let role = node.CachedControlType().ok()?;
             if is_taskbar_container(bar, bounds, &class, role) {
                 continue;
             }
@@ -171,20 +345,85 @@ fn scan(automation: &IUIAutomation) -> Option<Geometry> {
             {
                 return None;
             }
+            if !display.primary && !bar.contains(bounds) {
+                return None;
+            }
             occupied.push(bounds);
         }
-        GetWindowRect(hwnd, &mut actual).ok()?;
-        if as_rect(actual) != bar || !shell_allows_overlay() {
+        let group = group?;
+        let tray = tray.or_else(|| {
+            if display.primary {
+                return None;
+            }
+            // SAFETY: Read a visible shell child on this verified candidate taskbar.
+            let clock = FindWindowExW(Some(hwnd), None, w!("ClockButton"), None).ok()?;
+            if !IsWindowVisible(clock).as_bool()
+                || FindWindowExW(Some(hwnd), Some(clock), w!("ClockButton"), None).is_ok()
+            {
+                return None;
+            }
+            let clock = window_rect(clock)?;
+            (bar.contains(clock) && clock.left >= group.right).then_some(clock)
+        })?;
+        if !eligible(display, taskbar, bar) || (!display.primary && group.right > tray.left) {
             return None;
         }
         Some(Geometry {
+            taskbar,
+            screen: display.screen,
+            primary: display.primary,
             bar,
-            group: group?,
-            tray: tray?,
+            group,
+            tray,
             occupied,
             dpi: GetDpiForWindow(hwnd),
         })
     }
+}
+
+fn eligible(display: &Display, taskbar: Taskbar, bar: Rect) -> bool {
+    if !bottom_bar(display.screen, display.work, bar)
+        || !taskbar.current(bar)
+        || !shell_allows_overlay(display.screen)
+    {
+        return false;
+    }
+    // SAFETY: Read the shell's state and re-check the live monitor and taskbar.
+    unsafe {
+        let hwnd = taskbar.hwnd();
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+            || as_rect(info.rcMonitor) != display.screen
+            || as_rect(info.rcWork) != display.work
+        {
+            return false;
+        }
+        let mut appbar = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        if SHAppBarMessage(ABM_GETSTATE, &mut appbar) & ABS_AUTOHIDE as usize != 0 {
+            return false;
+        }
+        if display.primary {
+            SHAppBarMessage(ABM_GETTASKBARPOS, &mut appbar) != 0 && as_rect(appbar.rc) == bar
+        } else {
+            appbar.uEdge = ABE_BOTTOM;
+            appbar.rc = info.rcMonitor;
+            SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut appbar) == 0
+        }
+    }
+}
+
+fn bottom_bar(screen: Rect, work: Rect, bar: Rect) -> bool {
+    screen.contains(bar)
+        && bar.left == screen.left
+        && bar.right == screen.right
+        && bar.bottom == screen.bottom
+        && bar.top == work.bottom
 }
 
 fn is_taskbar_container(bar: Rect, bounds: Rect, class: &BSTR, role: UIA_CONTROLTYPE_ID) -> bool {
@@ -197,32 +436,29 @@ fn is_taskbar_container(bar: Rect, bounds: Rect, class: &BSTR, role: UIA_CONTROL
             || *class == "Xaml_WindowedPopupClass")
 }
 
-fn shell_allows_overlay() -> bool {
+fn shell_allows_overlay(screen: Rect) -> bool {
     // SAFETY: This reads the shell's current notification state without changing it.
     let state = unsafe { SHQueryUserNotificationState() }.ok();
     matches!(state, Some(QUNS_ACCEPTS_NOTIFICATIONS | QUNS_QUIET_TIME))
-        && foreground_is_fullscreen() == Some(false)
+        && fullscreen_on(screen) == Some(false)
 }
 
-pub(super) fn taskbar_focus_if_in_place(bar: Rect) -> Option<bool> {
+pub(super) fn taskbar_focus_if_in_place(geometry: &Geometry) -> Option<bool> {
     // SAFETY: These queries inspect the live shell window and never change its state.
     unsafe {
-        let taskbar = FindWindowW(TASKBAR_CLASS, None).ok()?;
-        let mut actual = RECT::default();
+        let taskbar = geometry.taskbar.hwnd();
         let mut appbar = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             ..Default::default()
         };
-        (IsWindowVisible(taskbar).as_bool()
-            && GetWindowRect(taskbar, &mut actual).is_ok()
-            && as_rect(actual) == bar
+        (geometry.taskbar.current(geometry.bar)
             && SHAppBarMessage(ABM_GETSTATE, &mut appbar) & ABS_AUTOHIDE as usize == 0
-            && shell_allows_overlay())
+            && shell_allows_overlay(geometry.screen))
         .then(|| GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == taskbar)
     }
 }
 
-pub(super) fn foreground_is_fullscreen() -> Option<bool> {
+fn fullscreen_on(screen: Rect) -> Option<bool> {
     // SAFETY: All screen-query arguments are valid and none of the handles are retained.
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -231,17 +467,7 @@ pub(super) fn foreground_is_fullscreen() -> Option<bool> {
         }
         let mut window = RECT::default();
         GetWindowRect(hwnd, &mut window).ok()?;
-        let mut monitor = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(
-            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-            &mut monitor,
-        )
-        .ok()
-        .ok()?;
-        Some(as_rect(window).contains(as_rect(monitor.rcMonitor)))
+        Some(as_rect(window).contains(screen))
     }
 }
 
@@ -291,8 +517,9 @@ unsafe extern "system" fn event(
 ) {
     // SAFETY: This callback runs out of context, sends only a scalar window message, and never unwinds.
     unsafe {
-        let message = if event_type == EVENT_SYSTEM_FOREGROUND {
-            WIDGET_FOREGROUND
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let (message, source) = if event_type == EVENT_SYSTEM_FOREGROUND {
+            (WIDGET_FOREGROUND, 0)
         } else if !hwnd.is_invalid()
             && matches!(
                 event_type,
@@ -304,21 +531,29 @@ unsafe extern "system" fn event(
                     | EVENT_OBJECT_LOCATIONCHANGE
             )
             && (object == OBJID_WINDOW.0 || object == OBJID_CLIENT.0)
-            && FindWindowW(TASKBAR_CLASS, None)
-                .is_ok_and(|bar| hwnd == bar || GetAncestor(hwnd, GA_ROOT) == bar)
+            && (class_is(root, TASKBAR_CLASS) || class_is(root, SECONDARY_CLASS))
         {
-            WIDGET_DIRTY
+            (WIDGET_DIRTY, root.0 as usize)
         } else if event_type == EVENT_OBJECT_LOCATIONCHANGE
             && !hwnd.is_invalid()
             && object == OBJID_WINDOW.0
             && hwnd == GetForegroundWindow()
         {
-            WIDGET_FOREGROUND
+            (WIDGET_FOREGROUND, 0)
         } else {
             return;
         };
+        let moved_child = if message == WIDGET_DIRTY
+            && event_type == EVENT_OBJECT_LOCATIONCHANGE
+            && object == OBJID_WINDOW.0
+            && hwnd != root
+        {
+            LPARAM(hwnd.0 as isize)
+        } else {
+            LPARAM(0)
+        };
         if let Ok(owner) = FindWindowW(CLASS, None) {
-            let _ = PostMessageW(Some(owner), message, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(owner), message, WPARAM(source), moved_child);
         }
     }
 }
@@ -333,6 +568,89 @@ mod tests {
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
+
+    #[test]
+    fn secondary_bottom_band_requires_matching_physical_work_area() {
+        let screen = Rect {
+            left: -1920,
+            top: -160,
+            right: 0,
+            bottom: 920,
+        };
+        let work = Rect {
+            bottom: 860,
+            ..screen
+        };
+        let bar = Rect { top: 860, ..screen };
+        assert!(bottom_bar(screen, work, bar));
+        assert!(!bottom_bar(screen, screen, bar));
+        assert!(!bottom_bar(screen, work, Rect { left: -1919, ..bar }));
+        assert!(!bottom_bar(screen, work, Rect { bottom: 921, ..bar }));
+    }
+
+    #[test]
+    fn adjacent_taskbars_keep_independent_widget_and_popup_coordinates_at_mixed_dpi() {
+        let tokens = Tokens::load().unwrap();
+        let widget = tokens.widget.dual_bar_size();
+        for dpi in [96, 120, 144, 168, 192] {
+            let screens = [
+                (
+                    Rect {
+                        left: -1600,
+                        top: -240,
+                        right: 0,
+                        bottom: 1440,
+                    },
+                    dpi,
+                ),
+                (
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1080,
+                    },
+                    96,
+                ),
+            ];
+            let places = screens.map(|(screen, dpi)| {
+                let bar = Rect {
+                    top: screen.bottom - px(48, dpi),
+                    ..screen
+                };
+                let group = Rect {
+                    left: bar.left + px(100, dpi),
+                    right: bar.left + px(320, dpi),
+                    ..bar
+                };
+                let tray = Rect {
+                    left: bar.right - px(100, dpi),
+                    ..bar
+                };
+                let work = Rect {
+                    bottom: bar.top,
+                    ..screen
+                };
+                assert!(bottom_bar(screen, work, bar));
+                let widget =
+                    place_widget(widget, dpi, bar, group, tray, &[group, tray], None).unwrap();
+                let (width, height) = tokens.dashboard.size(crate::config::DashboardMode::Compact);
+                let popup = crate::ui::place_popup(
+                    widget,
+                    work,
+                    px(width, dpi),
+                    px(height, dpi),
+                    px(8, dpi),
+                );
+                assert!(bar.contains(widget));
+                assert!(work.contains(popup));
+                (widget, popup)
+            });
+            assert!(!places[0].0.intersects(places[1].0));
+            assert!(!places[0].1.intersects(places[1].1));
+            assert_eq!(places[0].0.width(), px(widget.0, dpi));
+        }
+    }
 
     #[test]
     fn skips_only_the_full_bar_tooltip_container() {
@@ -377,7 +695,11 @@ mod tests {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap();
         }
         let (_apartment, automation) = automation().expect("UIA apartment");
-        let geometry = scan(&automation).expect("complete primary taskbar snapshot");
+        let geometry = scan_displays(&monitors::discover(), false, Some(&automation))
+            .into_iter()
+            .find(|monitor| monitor.display.primary)
+            .and_then(|monitor| monitor.geometry)
+            .expect("complete primary taskbar snapshot");
         let tokens = Tokens::load().unwrap();
         let distance = geometry
             .occupied
@@ -387,7 +709,7 @@ mod tests {
             .min()
             .unwrap_or(geometry.tray.left - geometry.group.right);
         let placed = place_widget(
-            &tokens.widget,
+            tokens.widget.dual_bar_size(),
             geometry.dpi,
             geometry.bar,
             geometry.group,
@@ -399,7 +721,7 @@ mod tests {
             "Taskbar DPI {}, first right-hand obstacle {} px away, needed {} px, widget placement: {}",
             geometry.dpi,
             distance,
-            px(8, geometry.dpi) + px(tokens.widget.width, geometry.dpi),
+            px(8, geometry.dpi) + px(tokens.widget.dual_bar_size().0, geometry.dpi),
             if placed.is_some() {
                 "available"
             } else {
@@ -413,7 +735,7 @@ mod tests {
             WidgetPosition::Beside,
         ] {
             let candidate = place_widget(
-                &tokens.widget,
+                tokens.widget.dual_bar_size(),
                 geometry.dpi,
                 geometry.bar,
                 geometry.group,

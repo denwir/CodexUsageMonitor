@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::analytics::{Confidence, Pace, WindowAnalytics};
+use crate::analytics::{Pace, WindowAnalytics, rate_spiked};
 use crate::config::SmartNotifications;
 
 use super::state::Connection;
@@ -303,10 +303,7 @@ impl SmartAlerts {
             let Ok(until_reset) = reset.duration_since(sample.observed_at_utc) else {
                 continue;
             };
-            let reliable = matches!(data.confidence, Confidence::Medium | Confidence::High);
-            let rate = data
-                .burn_rate_per_hour
-                .filter(|rate| reliable && *rate > 0.05);
+            let rate = data.reliable_burn_rate();
             if let Some(rate) = rate {
                 let seconds = remaining.percent() * 3600.0 / rate;
                 let ratio = seconds / until_reset.as_secs_f64();
@@ -330,7 +327,7 @@ impl SmartAlerts {
                 if rules.usage_spike
                     && track
                         .last_rate
-                        .is_some_and(|before| rate >= (before * 2.0).max(before + 4.0))
+                        .is_some_and(|before| rate_spiked(rate, before))
                     && allowed(event, kind, confirmed_at, &mut track.spike)
                 {
                     notices.push(window_notice(event, kind, reset, remaining));
@@ -390,6 +387,7 @@ fn allowed(event: Event, kind: WindowKind, now: Instant, sent: &mut Option<Insta
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analytics::Confidence;
     use crate::domain::usage::LimitWindow;
     use std::time::{Duration, UNIX_EPOCH};
 

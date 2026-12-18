@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex Usage Monitor · UI Evolution</title>
+<style>
+  * { box-sizing: border-box }
+  :root { font: 14px "Segoe UI Variable Text","Segoe UI",sans-serif; color-scheme: dark }
+  body { margin: 0; background: var(--window); color: var(--text) }
+  main { max-width: 1320px; margin: auto; padding: 32px 24px 56px }
+  h1,h2,h3,p { margin: 0 }
+  h1 { font-size: 30px; font-weight: 600 }
+  h2 { font-size: 20px; font-weight: 600 }
+  h3 { font-size: 14px; font-weight: 600 }
+  .muted, small { color: var(--secondary) }
+  header.top { display: flex; justify-content: space-between; align-items: end; gap: 20px; flex-wrap: wrap }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap }
+  section { margin-top: 32px }
+  section > h2 { margin-bottom: 12px }
+  button,select,input:not([type=checkbox]) { font: inherit; color: var(--text); background: var(--control); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px }
+  button,select { cursor: pointer }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+  button:hover,button[aria-pressed=true] { border-color: var(--accent) }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fit,minmax(234px,1fr)); gap: 8px }
+  .sample { padding: 8px; display: grid; gap: 8px; min-width: 0 }
+  .sample,.dashboard,.settings,.form { background: var(--card); border: 1px solid var(--border); border-radius: 10px }
+  .taskbar { min-height: 48px; display: grid; place-items: center; background: var(--taskbar,var(--window)); border-radius: 6px; font-variant-numeric: tabular-nums }
+  .widget { display: grid; align-content: center; padding-inline: var(--inset,6px); gap: var(--row-gap,2px); color: var(--text); font-size: var(--value-font,13px); line-height: 1; position: relative; font-variant-numeric: tabular-nums }
+  .widget[data-size=S] { --inset: 4px; --value-font: 12px; --row-gap: 2px; --track-height: 4px }
+  .widget[data-size=L] { --inset: 8px }
+  .widget .row { display: grid; grid-template-columns: 19px minmax(0,1fr) 32px; align-items: center; gap: 4px }
+  .widget .label { font-size: 10px; white-space: nowrap }
+  .widget .value { text-align: right; white-space: nowrap }
+  .value,.ring { color: var(--tone,var(--text)) }
+  .track { height: var(--track-height,6px); border-radius: 4px; background: var(--track); overflow: hidden }
+  .fill { height: 100%; width: var(--percent); border-radius: 4px; background: var(--tone) }
+  .widget.minimal { grid-template-columns: 1fr auto 1fr; align-items: center; column-gap: 2px }
+  .minimal span.group { display: flex; align-items: center; justify-content: space-between; min-width: 0 }
+  .minimal .value { font-size: 11px }
+  .widget.extended .row { grid-template-columns: 19px minmax(0,1fr) 32px 49px }
+  .time { font-size: 10px; text-align: right; color: var(--secondary); white-space: nowrap }
+  .widget.trend .row { grid-template-columns: 19px minmax(0,1fr) 32px 14px }
+  .trend-mark { font-size: 12px; text-align: center }
+  .widget.rings { grid-template-columns: 1fr 1fr; justify-items: center; gap: 4px }
+  .ring { position: relative; display: grid; place-items: center; width: var(--diameter); height: var(--diameter); flex: none; isolation: isolate; font-variant-numeric: tabular-nums }
+  .ring canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1 }
+  .ring .number { display: grid; text-align: center; line-height: 1; font-weight: 600 }
+  .ring small { margin-top: 3px; font-size: 9px }
+  .rings .ring { font-size: 10px }
+  .rings[data-size=S] .ring { font-size: 9px }
+  .rings .ring small { margin-top: 1px; font-size: 8px }
+  .sample .taskbar { padding: 0 2px }
+  .dashboards { display: flex; gap: 16px; overflow-x: auto; align-items: start; padding: 2px 2px 10px }
+  .dashboards figure { margin: 0; flex: none }
+  figcaption { margin-top: 6px; color: var(--secondary) }
+  .dashboard { background: var(--window); display: grid; grid-template-rows: auto auto 1fr auto; gap: 12px; padding: 16px; border-radius: 14px; font-size: 12px; align-content: start; flex: none }
+  .dashboard.Compact { width: 340px; height: 332px }
+  .dashboard.Standard { width: 400px; height: 560px }
+  .dashboard.Detailed { width: 480px; height: 640px }
+  .dash-head,.dash-footer { display: flex; gap: 8px; align-items: center; justify-content: space-between }
+  .dash-head { min-height: 36px }
+  .dash-head h3 { font-size: 16px }
+  .dash-head button { min-width: 28px }
+  .dash-footer { border-top: 1px solid var(--border); padding-top: 8px; color: var(--secondary); font-size: 11px }
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 12px }
+  .cards .limit,.insight,.budget,.history { border-radius: 10px; border: 1px solid var(--border); padding: 12px; background: var(--card) }
+  .limit { display: grid; justify-items: start; align-content: start; gap: 4px; min-width: 0 }
+  .limit .ring { justify-self: center; font-size: 32px }
+  .limit .ring small { font-size: 11px }
+  .limit .timer { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums }
+  .Compact .limit { justify-items: center }
+  .Compact .cards { height: 196px }
+  .chart { width: 100%; height: 48px; display: block; border-bottom: 1px solid var(--border); color: var(--tone) }
+  .analytics { display: grid; align-content: start; gap: 8px }
+  .insight { border-inline-start: 3px solid var(--tone,var(--accent)); display: grid; gap: 3px }
+  .budget h3,.history h3 { margin-bottom: 6px }
+  .budget dl { display: grid; grid-template-columns: auto 1fr auto 1fr; gap: 4px 8px; margin: 0 }
+  .budget dt { color: var(--secondary) }
+  .budget dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums }
+  .history { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 10px }
+  .settings { container-type: inline-size; max-width: 900px; height: 640px; display: grid; grid-template-rows: 52px minmax(0,1fr) auto; background: var(--window) }
+  .settings > header,.settings > footer { padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; gap: 8px; border-bottom: 1px solid var(--border) }
+  .settings > footer { border-top: 1px solid var(--border); border-bottom: 0; flex-wrap: wrap }
+  .work { display: grid; grid-template-columns: 200px minmax(0,1fr); min-height: 0 }
+  nav { padding: 12px 8px; border-right: 1px solid var(--border); overflow: auto }
+  nav button { display: block; width: 100%; text-align: left; background: transparent; border-color: transparent; padding: 8px 10px }
+  nav button[aria-pressed=true] { background: var(--control); border-color: transparent; box-shadow: inset 3px 0 var(--accent) }
+  .glyph { min-width: 26px; display: inline-block; font: 14px "Segoe Fluent Icons","Segoe MDL2 Assets" }
+  .workspace { overflow: auto; padding: 16px; scrollbar-gutter: stable }
+  .workspace h2 { margin-bottom: 12px }
+  .settings-columns { display: grid; grid-template-columns: minmax(240px,1fr) minmax(225px,1fr); gap: 12px; align-items: start }
+  @container (max-width: 730px) { .work { grid-template-columns: 156px minmax(0,1fr) } .settings-columns { grid-template-columns: 1fr } }
+  .form { padding: 10px 12px }
+  .field { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 0; font-size: 13px }
+  .field + .field { border-top: 1px solid var(--border) }
+  .live-preview { display: grid; gap: 10px }
+  .preview-dash { overflow: auto; max-width: 100%; max-height: 360px }
+  .primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent) }
+  .chip { font-size: 11px; color: var(--secondary); background: var(--control); padding: 2px 6px; border-radius: 4px; white-space: nowrap }
+  dialog { max-width: min(100%,520px); padding: 16px; background: var(--window); color: var(--text); border: 1px solid var(--border); border-radius: 14px }
+  dialog::backdrop { background: #0008 }
+  dialog form { margin-top: 10px; text-align: right }
+</style>
+<main>
+  <header class="top">
+    <div><h1>Codex Usage Monitor</h1><p class="muted">UI Evolution · макет M8.0 · демонстрационные данные</p></div>
+    <div class="toolbar" id="gallery-controls"></div>
+  </header>
+  <section><h2>Виджеты</h2><div class="gallery" id="widgets"></div></section>
+  <section><h2>Dashboard</h2><div class="dashboards" id="dashboards"></div></section>
+  <section><h2>Настройки</h2><div class="settings" id="settings">
+    <header><h3>Настройки Codex Usage Monitor</h3><span class="chip">v0.4.0 · макет</span></header>
+    <div class="work"><nav aria-label="Разделы настроек"></nav><div class="workspace"></div></div>
+    <footer><button data-action="reset">Сбросить раздел</button><small id="save-status" role="status"></small>
+      <div class="toolbar"><button data-action="cancel">Отмена</button><button data-action="apply">Применить</button><button class="primary" data-action="save">Сохранить</button></div>
+    </footer>
+  </div></section>
+</main>
+<dialog id="dashboard-dialog"><div id="dialog-content"></div><form method="dialog"><button>Закрыть</button></form></dialog>
+<script>
+  "use strict";
+  // Classic copies the v1 source palette in tokens.json for standalone file:// review.
+  const palettes = {
+    dark: {window:"#202020",card:"#2B2B2B",control:"#303030",border:"#626262",text:"#F5F5F5",secondary:"#A6A6A6",track:"#454545",healthy:"#54C78B",warning:"#F5C451",critical:"#FF6B6B",exhausted:"#FF9494",unknown:"#A6A6A6",stale:"#B5B5B5"},
+    light: {window:"#F3F3F3",card:"#FFFFFF",control:"#E9E9E9",border:"#858585",text:"#1B1B1B",secondary:"#616161",track:"#DFDFDF",healthy:"#146B3D",warning:"#795100",critical:"#AA2419",exhausted:"#8B1B13",unknown:"#585858",stale:"#5F5F5F"},
+    contrast: {window:"Canvas",card:"Canvas",control:"ButtonFace",border:"ButtonText",text:"CanvasText",secondary:"CanvasText",track:"GrayText",healthy:"CanvasText",warning:"CanvasText",critical:"CanvasText",exhausted:"CanvasText",unknown:"CanvasText",stale:"CanvasText"}
+  };
+  const accents = {Classic:["#60CDFF","#0067C0"],Fluent:["#78BFFF","#005FA9"],Emerald:["#57D9AA","#087052"],Aurora:["#67D7E8","#006979"],Violet:["#BEA3FF","#6140AC"],Graphite:["#C7CBD1","#505760"]};
+  const sizes = {
+    "Dual Bar": [[104,32],[124,40],[152,40]], "Dual Ring": [[92,32],[112,40],[144,40]],
+    "Minimal": [[88,32],[104,40],[128,40]], "Extended": [[144,32],[180,40],[212,40]],
+    "Trend Bar": [[120,32],[148,40],[184,40]]
+  };
+  const cases = {
+    Normal: [82,56], Warning: [35,28], Critical: [12,8], Exhausted: [0,0],
+    Mixed: [85,10], Offline: [null,null], Unknown: [82,null], Stale: [65,42], Loading: [null,null]
+  };
+  const modes = {Compact:[340,332],Standard:[400,560],Detailed:[480,640]};
+  const themeNames = {system:"Системная",light:"Светлая",dark:"Тёмная",contrast:"Высокая контрастность (проба)"};
+  const defaults = {
+    theme:"system",scheme:"Classic",colors:"Semantic",style:"Dual Bar",size:"M",position:"Авто",
+    adaptive:true,styleFallback:true,mode:"Standard",dashFallback:true,forecast:true,pace:true,charts:true,budget:true,
+    locale:"Русский",autostart:false,animations:true,monitorMode:"Основной",monitor:"Дисплей 2",inherit:true,widgetEnabled:true,
+    monitorStyle:"Dual Bar",monitorSize:"M",monitorPosition:"Авто",monitorAdaptive:true,monitorFallback:true,
+    history:true,retention:"30 дней",notifications:false,warning:"40",critical:"15",quiet:false,quietFrom:"23:00",quietTo:"08:00",
+    cli:"",refresh:"120",timeout:"15"
+  };
+  const gallery = {theme:"dark",scheme:"Classic",colors:"Semantic",scenario:"Normal"};
+  const preview = {surface:"Виджет",scenario:"Normal",taskbar:"Авто"};
+  let applied = {...defaults}, draft = {...applied}, page = "Виджет";
+  const sections = {
+    "Общие":"E713","Внешний вид":"E790","Виджет":"ECAA","Dashboard":"E9D9","Мониторы":"E7F4",
+    "Smart Monitor":"E9D2","Уведомления":"EA8F","Подключение":"E968","О программе":"E946"
+  };
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const options = choices => Array.isArray(choices) ? choices.map(value => [value,value]) : Object.entries(choices);
+  const select = (key, choices, value, label) => '<select data-key="' + key + '" aria-label="' + label + '">' +
+    options(choices).map(([v,name]) => '<option' + (v === value ? ' selected' : '') + ' value="' + v + '">' + name + '</option>').join("") + '</select>';
+  const field = (label,key,choices) => '<label class="field">' + label + (choices
+    ? select(key,choices,draft[key],label) : typeof draft[key] === "boolean"
+    ? '<input type="checkbox" data-key="' + key + '"' + (draft[key] ? ' checked' : '') + '>'
+    : '<input type="text" data-key="' + key + '">') + '</label>';
+  const activeTheme = c => c.theme === "system" ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : c.theme;
+  const scoped = (c, theme = activeTheme(c)) => Object.entries({...palettes[theme],
+    accent:theme === "contrast" ? "Highlight" : accents[c.scheme][Number(theme === "light")],
+    "on-accent":theme === "contrast" ? "HighlightText" : theme === "light" ? "#FFFFFF" : "#101010"
+  }).map(([key,v]) => '--' + key + ':' + v).join(';');
+  const tone = (v, s, colors) => s === "Stale" ? "stale" : v === null ? "unknown" :
+    colors === "Monochrome" ? "text" : v === 0 ? "exhausted" : v <= 15 ? "critical" :
+    v <= 40 ? "warning" : colors === "Accent" ? "accent" : "healthy";
+  const percent = (v,s) => v === null ? s === "Loading" ? "…" : "—" : v + "%";
+  const mark = (v,s) => s === "Stale" ? "◷" : v === null ? (s === "Loading" ? "…" : "–") : v === 0 ? "×" : v <= 15 ? "‼" : v <= 40 ? "!" : "";
+  const countdown = (v,s,i) => v === null || s === "Stale" ? "—" : ["2ч 15м","3д 8ч"][i];
+  const styleTone = (v,c) => "--tone:var(--" + tone(v,c.scenario,c.colors) + ")";
+  function ring(v,label,c,diameter,stroke) {
+    return '<div class="ring" style="--diameter:' + diameter + 'px;' + styleTone(v,c) + '">' +
+      '<canvas aria-hidden="true" data-ring="' + (v ?? 0) + '" data-stroke="' + stroke + '"></canvas>' +
+      '<span class="number">' + percent(v,c.scenario) + '<small>' + label + '</small></span></div>';
+  }
+  function widget(style,size,c) {
+    const [w,h] = sizes[style][["S","M","L"].indexOf(size)];
+    const classes = {"Dual Bar":"bars","Dual Ring":"rings","Minimal":"minimal","Extended":"extended","Trend Bar":"trend"};
+    const content = cases[c.scenario].map((v,i) => {
+      const label = i === 0 ? "5H" : "7D", s = c.scenario;
+      const glyph = mark(v,s);
+      const a = '<span class="label">' + label + '</span>';
+      const value = '<span class="value" aria-label="' + percent(v,s) + ' ' + s + '">' + percent(v,s) + '</span>';
+      if (style === "Dual Ring") return ring(v,label + glyph,c,h - 4,2);
+      if (style === "Minimal") return '<span class="group" style="' + styleTone(v,c) + '">' + a + value + '</span>';
+      const track = '<div class="track" aria-hidden="true"><div class="fill" style="--percent:' + (v ?? 0) + '%"></div></div>';
+      const extra = style === "Extended" ? '<span class="time">' + countdown(v,s,i) + '</span>' :
+        style === "Trend Bar" ? '<span class="trend-mark" title="' + (v === null || s === "Stale" ? "Нет данных" : v <= 15 ? "Ускорение расхода" : i ? "Стабильно" : "Расход") + '">' +
+        (v === null || s === "Stale" ? "·" : v <= 15 ? "⇊" : i ? "→" : "↘") + '</span>' : "";
+      return '<div class="row" style="' + styleTone(v,c) + '">' + a + track + value + extra + '</div>';
+    }).join(style === "Minimal" ? "<span>·</span>" : "");
+    // One fixed status mark preserves the width of both value fields.
+    const stateMark = style === "Dual Ring" ? "" : cases[c.scenario].map(v=>mark(v,c.scenario)).sort((a,b)=>b.length-a.length).find(Boolean) || "";
+    return '<div class="widget ' + classes[style] + '" data-size="' + size + '" style="width:' + w + 'px;height:' + h + 'px">' + content +
+      (stateMark ? '<small aria-label="' + c.scenario + '" style="position:absolute;inset:auto 2px 0 auto;font-size:8px;line-height:8px">' + stateMark + '</small>' : "") + '</div>';
+  }
+  function dashboard(mode,c) {
+    const compact = mode === "Compact", values = cases[c.scenario], s = c.scenario;
+    const fresh = !["Stale","Offline","Loading"].includes(s);
+    const status = {Offline:"Нет подключения",Unknown:"7D недоступен",Stale:"Данные устарели",Loading:"Подключение…"}[s] || "Подключено";
+    const insight = {Exhausted:"Лимит исчерпан",Offline:"Нет данных для прогноза",Unknown:"Недельный лимит недоступен",Stale:"Данные устарели",Loading:"Ожидаем первое обновление",Critical:"Риск исчерпания 5H",Mixed:"Риск исчерпания 7D",Warning:"Проверьте недельный бюджет",Normal:"Лимита хватит до сброса"}[s];
+    const rates = s === "Critical" ? [16,8] : s === "Mixed" ? [3,8] : s === "Warning" ? [3,0.6] : [3,0.4];
+    const cards = values.map((v,i) => {
+      const label = i ? "7D" : "5H", canForecast = fresh && v !== null && v > 0;
+      const hours = canForecast ? v / rates[i] : 0, minutes = Math.round(hours * 60);
+      const atRisk = canForecast && hours < (i ? 80 : 2.25);
+      const eta = minutes < 60 ? minutes + " мин" : Math.floor(minutes / 60) + " ч " + minutes % 60 + " мин";
+      const forecast = !canForecast ? "Прогноз · —" : atRisk ? "Исчерпание через " + eta : "Хватит до сброса";
+      return '<article class="limit"><h3>' + label + '</h3>' + ring(v,mark(v,s) || "осталось",c,104,7) +
+        '<span class="timer">' + countdown(v,s,i) + '</span><small>' + (fresh && v !== null ? (i ? "Сброс 16 дек., 22:00" : "Сегодня, 16:15") : "Время сброса —") + '</small>' +
+        (compact ? "" : '<small>' + (c.forecast ? forecast : "") + '</small><small>Расход · ' + (canForecast ? String(rates[i]).replace(".",",") + " п.п./ч" : "—") + '</small>' +
+          (c.charts ? '<canvas class="chart" aria-label="Демонстрационный график ' + label + '" data-chart="' + (fresh ? v ?? "" : "") + '" style="' + styleTone(v,c) + '"></canvas>' : "")) + '</article>';
+    }).join("");
+    const weekly = fresh && values[1] !== null, spent = weekly ? 100 - values[1] : 0;
+    const pace = weekly ? (spent / (100 * 88 / 168)).toFixed(2).replace(".",",") : "—";
+    return '<div class="dashboard ' + mode + '" style="' + scoped(c) + '">' +
+      '<header class="dash-head"><div><h3>Codex Usage</h3><small>' + (fresh ? "Plus · демо" : status) + '</small></div>' +
+      '<div class="toolbar"><span class="chip">' + status + '</span><button aria-label="Настройки" title="Настройки" data-dash-action="settings">⚙</button><button aria-label="Обновить" title="Обновить" data-dash-action="refresh">↻</button></div></header>' +
+      '<div class="cards">' + cards + '</div>' +
+      (compact ? '<div></div>' : '<div class="analytics"><div class="insight" style="' + styleTone(values[0],c) + '"><h3>Smart Insights</h3><span>' + insight + '</span></div>' +
+        (c.budget ? '<div class="budget"><h3>Недельный бюджет</h3><dl><dt>Осталось</dt><dd>' + (weekly ? values[1] + "%" : "—") +
+        '</dd><dt>Допустимо в день</dt><dd>' + (weekly ? (values[1] * 24 / 80).toFixed(1).replace(".",",") + " п.п." : "—") +
+        '</dd><dt>Время / расход</dt><dd>' + (weekly ? "52% / " + spent + "%" : "—") + '</dd>' +
+        (c.pace ? '<dt>Usage Pace</dt><dd>' + (weekly ? '×' + pace : "—") + '</dd>' : '') + '</dl></div>' : '') +
+        (mode === "Detailed" && c.charts ? '<div class="history"><h3>История лимитов</h3><small>5H · 1 час</small><small>7D · 24 часа</small></div>' : '') + '</div>') +
+      '<footer class="dash-footer"><span>App Server · ' + status + '</span><span>' + (s === "Offline" || s === "Loading" ? "—" : "Обновлено в " + (s === "Stale" ? "13:45" : "14:00")) +
+      (mode === "Detailed" ? " · v0.4.0" : "") + '</span></footer></div>';
+  }
+  function paint(root) {
+    root.querySelectorAll("canvas").forEach(canvas => {
+      const {width:w,height:h} = canvas.getBoundingClientRect();
+      if (!w || !h) return;
+      const scale = devicePixelRatio;
+      canvas.width = Math.round(w * scale); canvas.height = Math.round(h * scale);
+      const ctx = canvas.getContext("2d"); ctx.scale(scale,scale);
+      const css = getComputedStyle(canvas);
+      ctx.strokeStyle = css.color;
+      if (canvas.dataset.ring !== undefined) {
+        const stroke = Number(canvas.dataset.stroke), fraction = Number(canvas.dataset.ring) / 100;
+        const arc = end => { ctx.beginPath(); ctx.arc(w/2,h/2,(w-stroke)/2,-Math.PI/2,end); ctx.stroke(); };
+        ctx.lineWidth = stroke; ctx.lineCap = "round"; ctx.strokeStyle = css.getPropertyValue("--track").trim();
+        arc(1.5*Math.PI); ctx.strokeStyle = css.color;
+        if (fraction) arc(-Math.PI/2 + Math.PI*2*fraction);
+      } else {
+        const end = Number(canvas.dataset.chart);
+        if (!canvas.dataset.chart) return;
+        const points = [18,18,14,14,10,7,7,3,3,0].map(d=>Math.min(100,end+d));
+        const y = v => h - 2 - (h - 4)*v/100;
+        ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(0,y(points[0]));
+        points.slice(1).forEach((v,i) => {const x=(i+1)*w/(points.length-1); ctx.lineTo(x,y(points[i])); ctx.lineTo(x,y(v));});
+        ctx.stroke();
+      }
+    });
+  }
+  const displayConfig = c => ({...c,forecast:c.forecast ?? true,pace:c.pace ?? true,charts:c.charts ?? true,budget:c.budget ?? true});
+  function renderGallery() {
+    document.documentElement.style.cssText = scoped(gallery);
+    document.documentElement.style.colorScheme = activeTheme(gallery) === "light" ? "light" : "dark";
+    const c = displayConfig(gallery);
+    $("#widgets").innerHTML = Object.entries(sizes).map(([style,rows]) =>
+      '<article class="sample"><h3>' + style + '</h3>' + rows.map(([w,h],i) =>
+        '<div class="taskbar">' + widget(style,["S","M","L"][i],c) + '</div><small>' + ["S","M","L"][i] + ' · ' + w + ' × ' + h + ' DIP</small>').join("") + '</article>').join("");
+    $("#dashboards").innerHTML = Object.entries(modes).map(([mode,[w,h]]) =>
+      '<figure>' + dashboard(mode,c) + '<figcaption>' + mode + ' · ' + w + ' × ' + h + ' DIP</figcaption></figure>').join("");
+    paint($("#widgets")); paint($("#dashboards"));
+  }
+  const forms = {
+    "Общие": () => field("Язык","locale",["Русский","English"]) + field("Автозапуск","autostart"),
+    "Внешний вид": () => field("Тема","theme",themeNames) + field("Цветовая схема","scheme",Object.keys(accents)) + field("Индикация","colors",["Semantic","Accent","Monochrome"]) + field("Анимации","animations"),
+    "Виджет": () => field("Вариант","style",Object.keys(sizes)) + field("Размер","size",["S","M","L","Auto"]) +
+      field("Положение","position",["Авто","Слева","Справа","Перед значками","Рядом со значками"]) +
+      field("Уменьшать размер","adaptive") + field("Переходить на Minimal","styleFallback"),
+    "Dashboard": () => field("Режим","mode",Object.keys(modes)) + field("Уменьшать панель","dashFallback") + field("Прогноз","forecast") + field("Usage Pace","pace") + field("Графики","charts") + field("Недельный бюджет","budget"),
+    "Мониторы": () => field("Режим","monitorMode",["Основной","Выбранный","Все","Индивидуально"]) +
+      '<p class="muted">Дисплей 1 · основной · 100%<br>Дисплей 2 · 150% · панель подтверждается<br>Дисплей 3 · отключён</p>' +
+      field("Монитор","monitor",["Дисплей 1","Дисплей 2","Дисплей 3"]) + field("Виджет включён","widgetEnabled") + field("Наследовать общие параметры","inherit") +
+      (!draft.inherit ? '<p class="muted">Поля индивидуального размещения</p>' + field("Вариант","monitorStyle",Object.keys(sizes)) + field("Размер","monitorSize",["S","M","L","Auto"]) +
+      field("Положение","monitorPosition",["Авто","Слева","Справа","Перед значками","Рядом со значками"]) + field("Уменьшать размер","monitorAdaptive") + field("Переходить на Minimal","monitorFallback") : ""),
+    "Smart Monitor": () => field("Локальная история","history") + field("Срок хранения","retention",["7 дней","30 дней","90 дней"]) + '<p class="muted">Параметры показа аналитики доступны в Dashboard.</p>',
+    "Уведомления": () => field("Уведомления","notifications") + field("Предупреждение, %","warning") + field("Критический порог, %","critical") +
+      field("Тихие часы","quiet") + field("Начало","quietFrom") + field("Конец","quietTo"),
+    "Подключение": () => field("Путь к Codex CLI","cli") + field("Обновление, с","refresh") + field("Таймаут, с","timeout"),
+    "О программе": () => '<h3>Codex Usage Monitor</h3><p class="muted">v0.4.0 · GPL-3.0-only</p><p><a style="color:var(--accent)" href="https://github.com/denwir/CodexUsageMonitor">Репозиторий</a></p>'
+  };
+  const sectionName = p => ["Внешний вид","Виджет","Dashboard"].includes(p);
+  function renderPreview() {
+    const canvas = $(".preview-target");
+    if (!canvas) return;
+    const c = {...draft,scenario:preview.scenario}, size = draft.size === "Auto" ? "L" : draft.size;
+    const sampleTheme = preview.taskbar === "Светлая" ? "light" : preview.taskbar === "Тёмная" ? "dark" : activeTheme(c);
+    canvas.innerHTML = preview.surface === "Dashboard"
+      ? '<div class="preview-dash">' + dashboard(c.mode,c) + '</div>'
+      : '<div class="taskbar" style="' + scoped(c,activeTheme(c) === "contrast" ? "contrast" : sampleTheme) + '">' + widget(c.style,size,c) + '</div><small>' + c.style + ' · ' + size + '</small>';
+    paint(canvas);
+  }
+  function renderSettings() {
+    const settings = $("#settings");
+    settings.style.cssText = scoped(draft);
+    $("nav",settings).innerHTML = Object.entries(sections).map(([name,glyph]) => '<button data-page="' + name +
+      '" aria-pressed="' + (name === page) + '"><span class="glyph" aria-hidden="true">&#x' + glyph + ';</span>' + name + '</button>').join("");
+    $(".workspace",settings).innerHTML = '<h2>' + page + '</h2><div class="settings-columns"><div class="form">' + forms[page]() + '</div>' +
+      (sectionName(page) ? '<aside class="form live-preview"><h3>Предпросмотр</h3><small>Демонстрационные данные</small>' +
+      '<label class="field">Поверхность' + select("surface",["Виджет","Dashboard"],preview.surface,"Поверхность") + '</label>' +
+      '<label class="field">Состояние' + select("scenario",Object.keys(cases),preview.scenario,"Состояние") + '</label>' +
+      '<label class="field">Панель задач' + select("taskbar",["Авто","Светлая","Тёмная"],preview.taskbar,"Панель задач") + '</label>' +
+      '<div class="preview-target"></div><button data-action="expand">Открыть Dashboard целиком</button></aside>' : '') + '</div>';
+    settings.querySelectorAll('input[type=text]').forEach(input=>input.value=draft[input.dataset.key]);
+    renderPreview();
+  }
+  $("#gallery-controls").innerHTML = [
+    ["theme",themeNames,"Тема"],["scheme",Object.keys(accents),"Схема"],["colors",["Semantic","Accent","Monochrome"],"Цветовая индикация"],["scenario",Object.keys(cases),"Данные"]
+  ].map(([key,choices,label]) => select(key,choices,gallery[key],label)).join("");
+  $("#gallery-controls").addEventListener("change", e => { gallery[e.target.dataset.key] = e.target.value; renderGallery(); });
+  $("#settings").addEventListener("change", e => {
+    const key = e.target.dataset.key;
+    if (!key) return;
+    if (Object.hasOwn(preview,key)) { preview[key] = e.target.value; renderPreview(); return; }
+    draft[key] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+    $("#settings").style.cssText = scoped(draft);
+    $("#save-status").textContent = "Черновик";
+    if (key === "inherit") { renderSettings(); $('[data-key="inherit"]').focus(); } else renderPreview();
+  });
+  const sectionKeys = {
+    "Общие":["locale","autostart"], "Внешний вид":["theme","scheme","colors","animations"],
+    "Виджет":["style","size","position","adaptive","styleFallback"], "Dashboard":["mode","dashFallback","forecast","pace","charts","budget"],
+    "Мониторы":["monitorMode","monitor","inherit","widgetEnabled","monitorStyle","monitorSize","monitorPosition","monitorAdaptive","monitorFallback"], "Smart Monitor":["history","retention"],
+    "Уведомления":["notifications","warning","critical","quiet","quietFrom","quietTo"], "Подключение":["cli","refresh","timeout"], "О программе":[]
+  };
+  document.addEventListener("click", e => {
+    const button = e.target.closest("button");
+    if (!button) return;
+    const {page:next,action,dashAction} = button.dataset;
+    if (next) { page=next; if (page === "Dashboard") preview.surface="Dashboard"; if (page === "Виджет") preview.surface="Виджет"; renderSettings(); $('[data-page="' + next + '"]').focus(); }
+    if (action === "expand") {
+      $("#dialog-content").innerHTML = dashboard(draft.mode,{...draft,scenario:preview.scenario});
+      $("#dashboard-dialog").showModal(); paint($("#dialog-content"));
+    }
+    if (action === "reset") { sectionKeys[page].forEach(k=>draft[k]=defaults[k]); renderSettings(); $("#save-status").textContent = "Сброс в черновике"; }
+    if (action === "cancel") { draft={...applied}; renderSettings(); $("#save-status").textContent = "Изменения отменены"; }
+    if (action === "apply" || action === "save") { applied={...draft}; $("#save-status").textContent = "Применено в макете"; }
+    if (dashAction === "settings") {
+      $("#dashboard-dialog").close(); page="Dashboard"; preview.surface="Dashboard"; renderSettings(); $('[data-page="Dashboard"]').focus();
+    }
+    if (dashAction === "refresh") button.closest(".dashboard").querySelector("footer span:last-child").textContent = "Демо обновлено в 14:00";
+  });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { renderGallery(); renderSettings(); });
+  addEventListener("resize", () => paint(document));
+  renderGallery(); renderSettings();
+</script>
+</html>
