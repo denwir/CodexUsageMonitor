@@ -67,6 +67,62 @@ pub struct WindowAnalytics {
     pub budget_per_day: Option<f64>,
 }
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TrendDirection {
+    #[default]
+    Unknown,
+    Stable,
+    Decreasing,
+    Accelerating,
+    Reset,
+}
+
+impl WindowAnalytics {
+    pub(crate) fn reliable_burn_rate(&self) -> Option<f64> {
+        let reliable = matches!(self.confidence, Confidence::Medium | Confidence::High);
+        self.burn_rate_per_hour
+            .filter(|rate| reliable && *rate > 0.05)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn trend_direction(&self) -> TrendDirection {
+        let [.., previous, current] = self.trend.as_slice() else {
+            return TrendDirection::Unknown;
+        };
+        if current.reset {
+            return TrendDirection::Reset;
+        }
+        if !current.connected || current.at <= previous.at {
+            return TrendDirection::Unknown;
+        }
+        let drop = previous.remaining.percent() - current.remaining.percent();
+        if drop < 0.0 {
+            return TrendDirection::Unknown;
+        }
+        if drop == 0.0 {
+            return TrendDirection::Stable;
+        }
+        let latest_rate = drop * 3600.0 / (current.at - previous.at) as f64;
+        if self
+            .reliable_burn_rate()
+            .is_some_and(|baseline| rate_spiked(latest_rate, baseline))
+        {
+            TrendDirection::Accelerating
+        } else {
+            TrendDirection::Decreasing
+        }
+    }
+}
+
+pub(crate) fn rate_spiked(rate: f64, baseline: f64) -> bool {
+    rate >= (baseline * 2.0).max(baseline + 4.0)
+}
+
+pub(crate) fn remaining_budget_per_hour(remaining: RemainingPercent, seconds: f64) -> Option<f64> {
+    (seconds > 0.0).then(|| remaining.percent() * 3600.0 / seconds)
+}
+
 impl Default for WindowAnalytics {
     fn default() -> Self {
         Self {
@@ -183,8 +239,7 @@ pub fn analyze(
         })
         .collect();
     let reset_seconds = last.reset.saturating_sub(now);
-    let budget_per_hour =
-        (reset_seconds > 0).then(|| last.remaining.percent() * 3600.0 / reset_seconds as f64);
+    let budget_per_hour = remaining_budget_per_hour(last.remaining, reset_seconds as f64);
     let mut result = WindowAnalytics {
         pace: pace(
             last.remaining,
@@ -273,6 +328,33 @@ fn adjacent(before: Observation, after: Observation, gap: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_trend_distinguishes_spikes_resets_and_disconnected_points() {
+        let point = |at, remaining| TrendPoint {
+            at,
+            remaining: RemainingPercent::new(remaining).unwrap(),
+            connected: true,
+            reset: false,
+        };
+        let mut data = WindowAnalytics {
+            confidence: Confidence::Medium,
+            burn_rate_per_hour: Some(5.0),
+            trend: vec![point(0, 80.0), point(360, 80.0)],
+            ..Default::default()
+        };
+        assert_eq!(data.trend_direction(), TrendDirection::Stable);
+        data.trend[1] = point(360, 79.5);
+        assert_eq!(data.trend_direction(), TrendDirection::Decreasing);
+        data.trend[1] = point(360, 78.0);
+        assert_eq!(data.trend_direction(), TrendDirection::Accelerating);
+        data.confidence = Confidence::Low;
+        assert_eq!(data.trend_direction(), TrendDirection::Decreasing);
+        data.trend[1].connected = false;
+        assert_eq!(data.trend_direction(), TrendDirection::Unknown);
+        data.trend[1].reset = true;
+        assert_eq!(data.trend_direction(), TrendDirection::Reset);
+    }
 
     fn observation(at: i64, remaining: f64, reset: i64) -> Observation {
         Observation {

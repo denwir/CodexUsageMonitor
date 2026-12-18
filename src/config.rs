@@ -16,7 +16,6 @@ pub struct Config {
     pub general: GeneralConfig,
     pub history: HistoryConfig,
     pub analytics: AnalyticsConfig,
-    pub smart_monitor: SmartMonitorConfig,
     pub notifications: NotificationConfig,
 }
 
@@ -40,7 +39,7 @@ impl Default for AnalyticsConfig {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum PopupMode {
+enum LegacyPopupMode {
     Compact,
     #[default]
     Expanded,
@@ -48,8 +47,8 @@ pub enum PopupMode {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
-pub struct SmartMonitorConfig {
-    pub popup_mode: PopupMode,
+struct LegacySmartMonitor {
+    popup_mode: LegacyPopupMode,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -179,6 +178,259 @@ pub struct UiConfig {
     pub mode: Mode,
     pub locale: Locale,
     pub position: Option<WidgetPosition>,
+    #[serde(skip_serializing_if = "AppearanceConfig::is_default")]
+    pub appearance: AppearanceConfig,
+    #[serde(skip_serializing_if = "WidgetConfig::is_default")]
+    pub widget: WidgetConfig,
+    #[serde(skip_serializing_if = "DashboardConfig::is_default")]
+    pub dashboard: DashboardConfig,
+    #[serde(skip_serializing_if = "MonitorConfig::is_default")]
+    pub monitors: MonitorConfig,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MonitorConfig {
+    pub mode: MonitorMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub overrides: std::collections::BTreeMap<String, MonitorOverride>,
+}
+
+impl MonitorConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(crate) fn widget_for(
+        &self,
+        id: Option<&str>,
+        primary: bool,
+        ui: &UiConfig,
+    ) -> Option<(WidgetConfig, Option<WidgetPosition>)> {
+        match self.mode {
+            MonitorMode::Primary if !primary => return None,
+            MonitorMode::Selected if id.is_none() || id != self.selected.as_deref() => return None,
+            MonitorMode::Custom if id.is_none() => return None,
+            _ => {}
+        }
+        let overrides = id
+            .and_then(|id| self.overrides.get(id))
+            .filter(|_| self.mode == MonitorMode::Custom);
+        if overrides.is_some_and(|rule| !rule.enabled) {
+            return None;
+        }
+        let mut widget = ui.widget;
+        let mut position = ui.position;
+        if let Some(rule) = overrides {
+            widget.style = rule.style.unwrap_or(widget.style);
+            widget.size = rule.size.unwrap_or(widget.size);
+            widget.adaptive_size = rule.adaptive_size.unwrap_or(widget.adaptive_size);
+            widget.allow_style_fallback = rule
+                .allow_style_fallback
+                .unwrap_or(widget.allow_style_fallback);
+            position = match rule.position {
+                None => position,
+                Some(MonitorPosition::Auto) => None,
+                Some(MonitorPosition::Left) => Some(WidgetPosition::Left),
+                Some(MonitorPosition::Right) => Some(WidgetPosition::Right),
+                Some(MonitorPosition::Before) => Some(WidgetPosition::Before),
+                Some(MonitorPosition::Beside) => Some(WidgetPosition::Beside),
+            };
+        }
+        Some((widget, position))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorMode {
+    #[default]
+    Primary,
+    Selected,
+    All,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorPosition {
+    Auto,
+    Left,
+    Right,
+    Before,
+    Beside,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MonitorOverride {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<WidgetStyle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<WidgetSize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<MonitorPosition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive_size: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_style_fallback: Option<bool>,
+}
+
+impl Default for MonitorOverride {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: None,
+            size: None,
+            position: None,
+            adaptive_size: None,
+            allow_style_fallback: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DashboardMode {
+    Compact,
+    #[default]
+    #[serde(alias = "detailed")]
+    Standard,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DashboardConfig {
+    pub mode: DashboardMode,
+    pub adaptive_layout: bool,
+    pub show_forecast: bool,
+    pub show_pace: bool,
+    pub show_trends: bool,
+    pub show_weekly_budget: bool,
+}
+
+impl DashboardConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for DashboardConfig {
+    fn default() -> Self {
+        Self {
+            mode: DashboardMode::Standard,
+            adaptive_layout: true,
+            show_forecast: true,
+            show_pace: true,
+            show_trends: true,
+            show_weekly_budget: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WidgetConfig {
+    pub style: WidgetStyle,
+    pub size: WidgetSize,
+    pub adaptive_size: bool,
+    pub allow_style_fallback: bool,
+}
+
+impl WidgetConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for WidgetConfig {
+    fn default() -> Self {
+        Self {
+            style: WidgetStyle::DualBar,
+            size: WidgetSize::Medium,
+            adaptive_size: true,
+            allow_style_fallback: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetStyle {
+    DualBar,
+    DualRing,
+    Minimal,
+    Extended,
+    TrendBar,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetSize {
+    Small,
+    Medium,
+    Large,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppearanceConfig {
+    pub color_scheme: ColorScheme,
+    pub color_mode: ColorMode,
+}
+
+impl AppearanceConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorScheme {
+    #[default]
+    Classic,
+    Fluent,
+    Emerald,
+    Aurora,
+    Violet,
+    Graphite,
+}
+
+#[cfg(windows)]
+impl ColorScheme {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Classic,
+        Self::Fluent,
+        Self::Emerald,
+        Self::Aurora,
+        Self::Violet,
+        Self::Graphite,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Fluent => "Fluent",
+            Self::Emerald => "Emerald",
+            Self::Aurora => "Aurora",
+            Self::Violet => "Violet",
+            Self::Graphite => "Graphite",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorMode {
+    #[default]
+    Semantic,
+    Accent,
+    Monochrome,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -262,7 +514,7 @@ pub struct GeneralConfig {
     pub portable: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigIssue {
     Unreadable,
     InvalidToml,
@@ -299,7 +551,27 @@ impl StagedConfig {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigIssue> {
-        let config: Self = toml::from_str(text).map_err(|_| ConfigIssue::InvalidToml)?;
+        let invalid = ConfigIssue::InvalidToml;
+        let mut table: toml::Table = toml::from_str(text).map_err(|_| invalid)?;
+        if let Some(legacy) = table.remove("smart_monitor") {
+            let legacy: LegacySmartMonitor = legacy.try_into().map_err(|_| invalid)?;
+            if legacy.popup_mode == LegacyPopupMode::Compact {
+                let ui = table
+                    .entry("ui")
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                    .ok_or(invalid)?;
+                let dashboard = ui
+                    .entry("dashboard")
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                    .ok_or(invalid)?;
+                dashboard
+                    .entry("mode")
+                    .or_insert_with(|| toml::Value::String("compact".into()));
+            }
+        }
+        let config: Self = toml::Value::Table(table).try_into().map_err(|_| invalid)?;
         config.validate()?;
         Ok(config)
     }
@@ -419,6 +691,155 @@ pub fn writable_portable_path(executable: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_migrates_legacy_mode_and_prioritizes_an_explicit_mode() {
+        let migrated = Config::parse("[smart_monitor]\npopup_mode = \"compact\"").unwrap();
+        assert_eq!(migrated.ui.dashboard.mode, DashboardMode::Compact);
+        let encoding = toml::to_string(&migrated).unwrap();
+        assert!(!encoding.contains("smart_monitor"));
+        assert_eq!(Config::parse(&encoding).unwrap(), migrated);
+        let expanded = Config::parse("[smart_monitor]\npopup_mode = \"expanded\"").unwrap();
+        assert_eq!(expanded.ui.dashboard.mode, DashboardMode::Standard);
+        let both = Config::parse(
+            "[smart_monitor]\npopup_mode = \"compact\"\n[ui.dashboard]\nmode = \"detailed\"\nshow_trends = false",
+        ).unwrap();
+        assert_eq!(both.ui.dashboard.mode, DashboardMode::Standard);
+        assert!(!both.ui.dashboard.show_trends);
+        assert_eq!(
+            Config::parse("[smart_monitor]\npopup_mode = \"expanded\"\nother = true"),
+            Err(ConfigIssue::InvalidToml)
+        );
+    }
+
+    #[test]
+    fn widget_preferences_round_trip_without_changing_legacy_placement() {
+        let old = Config::parse("[ui]\nmode = \"tray\"\nposition = \"right\"").unwrap();
+        assert_eq!(old.ui.widget, WidgetConfig::default());
+        let input = r#"
+[ui]
+mode = "tray"
+position = "right"
+
+[ui.widget]
+style = "trend_bar"
+size = "auto"
+adaptive_size = false
+allow_style_fallback = false
+"#;
+        let config = Config::parse(input).unwrap();
+        assert_eq!(config.ui.mode, old.ui.mode);
+        assert_eq!(config.ui.position, old.ui.position);
+        assert_eq!(config.ui.widget.style, WidgetStyle::TrendBar);
+        assert_eq!(config.ui.widget.size, WidgetSize::Auto);
+        assert_eq!(
+            Config::parse(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn monitor_preferences_choose_exact_identity_and_inherit_by_field() {
+        let legacy = Config::parse("[ui]\nposition = \"right\"").unwrap();
+        assert_eq!(legacy.ui.monitors.mode, MonitorMode::Primary);
+        assert!(
+            legacy
+                .ui
+                .monitors
+                .widget_for(None, true, &legacy.ui)
+                .is_some()
+        );
+        assert!(
+            legacy
+                .ui
+                .monitors
+                .widget_for(Some("desk"), false, &legacy.ui)
+                .is_none()
+        );
+        let mut config = Config::parse(
+            r#"
+[ui]
+position = "right"
+[ui.widget]
+style = "dual_ring"
+allow_style_fallback = false
+[ui.monitors]
+mode = "custom"
+selected = "desk"
+[ui.monitors.overrides.desk]
+size = "large"
+position = "auto"
+adaptive_size = false
+[ui.monitors.overrides.laptop]
+enabled = false
+"#,
+        )
+        .unwrap();
+        let ui = &config.ui;
+        let (preferred, position) = ui.monitors.widget_for(Some("desk"), false, ui).unwrap();
+        assert_eq!(preferred.style, WidgetStyle::DualRing);
+        assert_eq!(preferred.size, WidgetSize::Large);
+        assert!(!preferred.adaptive_size);
+        assert!(!preferred.allow_style_fallback);
+        assert_eq!(position, None);
+        assert!(ui.monitors.widget_for(Some("laptop"), true, ui).is_none());
+        assert_eq!(
+            ui.monitors.widget_for(Some("new-dock"), false, ui),
+            Some((ui.widget, ui.position))
+        );
+        assert_eq!(
+            Config::parse(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+        config.ui.monitors.mode = MonitorMode::Selected;
+        for id in [None, Some("new-dock"), Some("Desk")] {
+            assert!(
+                config
+                    .ui
+                    .monitors
+                    .widget_for(id, true, &config.ui)
+                    .is_none()
+            );
+        }
+        assert!(
+            config
+                .ui
+                .monitors
+                .widget_for(Some("desk"), false, &config.ui)
+                .is_some()
+        );
+        config.ui.monitors.mode = MonitorMode::All;
+        assert!(
+            config
+                .ui
+                .monitors
+                .widget_for(None, false, &config.ui)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn appearance_keeps_legacy_defaults_and_round_trips_new_preferences() {
+        let legacy = Config::parse("[ui]\ntheme = \"dark\"\nposition = \"before\"").unwrap();
+        assert_eq!(legacy.ui.appearance, AppearanceConfig::default());
+        assert!(
+            !toml::to_string(&legacy)
+                .unwrap()
+                .contains("[ui.appearance]")
+        );
+        let styled = Config::parse(
+            "[ui]\ntheme = \"dark\"\nposition = \"before\"\n[ui.appearance]\ncolor_scheme = \"emerald\"\ncolor_mode = \"monochrome\"",
+        )
+        .unwrap();
+        assert_eq!(styled.ui.theme, legacy.ui.theme);
+        assert_eq!(styled.ui.position, legacy.ui.position);
+        assert_eq!(styled.ui.appearance.color_scheme, ColorScheme::Emerald);
+        assert_eq!(styled.ui.appearance.color_mode, ColorMode::Monochrome);
+        assert_eq!(
+            Config::parse(&toml::to_string(&styled).unwrap()).unwrap(),
+            styled
+        );
+    }
 
     #[test]
     fn quiet_hours_cross_midnight_and_snooze_survives_round_trip() {

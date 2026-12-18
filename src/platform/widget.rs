@@ -2,7 +2,6 @@ use std::{
     ffi::c_void,
     mem::size_of,
     ptr, slice,
-    sync::mpsc::TryRecvError,
     time::{Duration, Instant},
 };
 
@@ -19,26 +18,27 @@ use windows::{
 };
 
 use crate::{
-    config::WidgetPosition,
+    analytics::TrendDirection,
+    config::{Locale, WidgetConfig, WidgetPosition, WidgetStyle},
     domain::{
         state::Connection,
         usage::{LimitBand, RemainingPercent},
     },
-    ui::{Font, Palette, Rect, Rgb, Themes, Tokens, Widget, fill_length, place_widget, px},
+    ui::{
+        Font, Palette, Rect, ResolvedTheme, Rgb, Tokens, Widget, contrast, fill_length,
+        place_widget, px,
+        widget_layout::{Graphic, Layout, Variant},
+    },
 };
 
 use super::{
     Window, colorref,
     mouse_menu::{MouseMenu, Target},
-    taskbar::{
-        Geometry, Hook, Scanner, TASKBAR_CLASS, foreground_is_fullscreen, taskbar_focus_if_in_place,
-    },
+    taskbar::{Geometry, taskbar_focus_if_in_place},
     value_text, wide,
 };
 
-const DEBOUNCE: Duration = Duration::from_millis(100);
 const LAYOUT_GRACE: Duration = Duration::from_millis(250);
-const INTERVAL: Duration = Duration::from_millis(600);
 const MAX_AGE: Duration = Duration::from_millis(1200);
 const SAMPLES: i32 = 2;
 
@@ -87,6 +87,15 @@ struct Drawing {
     limits: [(Option<RemainingPercent>, LimitBand); 2],
     connection: Connection,
     interaction: Interaction,
+    variant: Variant,
+    details: Details,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Details {
+    pub locale: Locale,
+    pub reset_minutes: [Option<u64>; 2],
+    pub trends: [TrendDirection; 2],
 }
 
 impl Drawing {
@@ -147,16 +156,12 @@ fn pointer(region: Rect) -> Interaction {
 pub(super) struct Overlay {
     pub position: Option<WidgetPosition>,
     window: Window,
-    _hooks: [Hook; 2],
     owner: HWND,
-    scanner: Scanner,
-    pending: bool,
-    next_scan: Instant,
-    changed: Instant,
     layout_deadline: Option<Instant>,
     geometry: Option<(Instant, Geometry)>,
     background: Option<[Rgb; 5]>,
     drawing: Option<Drawing>,
+    appearance: Option<ResolvedTheme>,
 }
 
 impl Overlay {
@@ -171,7 +176,7 @@ impl Overlay {
                     | WS_EX_LAYERED
                     | WS_EX_TRANSPARENT,
                 w!("STATIC"),
-                w!("Codex Usage Dual Bar"),
+                w!("Codex Usage Widget"),
                 WS_POPUP,
                 0,
                 0,
@@ -184,49 +189,60 @@ impl Overlay {
             )
             .ok()?
         });
-        let now = Instant::now();
         Some(Self {
             position,
             window,
-            _hooks: Hook::install()?,
             owner,
-            scanner: Scanner::start()?,
-            pending: false,
-            next_scan: now,
-            changed: now,
             layout_deadline: None,
             geometry: None,
             background: None,
             drawing: None,
+            appearance: None,
         })
     }
 
     pub fn invalidate(&mut self) {
-        let now = Instant::now();
-        self.changed = now;
-        self.next_scan = now + DEBOUNCE;
         self.layout_deadline = None;
         self.geometry = None;
         self.hide();
     }
 
+    pub fn child_moved_outside(&self, child: HWND) -> bool {
+        self.geometry
+            .as_ref()
+            .zip(self.drawing)
+            .is_some_and(|((_, geometry), drawing)| {
+                geometry.child_moved_outside(child, drawing.region)
+            })
+    }
+
     pub fn taskbar_changed(&mut self) {
-        let now = Instant::now();
-        if self.layout_deadline.is_none() {
-            self.changed = now;
-            self.layout_deadline = Some(now + LAYOUT_GRACE);
+        if self
+            .geometry
+            .as_ref()
+            .is_some_and(|(_, geometry)| geometry.primary)
+        {
+            self.layout_deadline
+                .get_or_insert(Instant::now() + LAYOUT_GRACE);
+        } else {
+            self.invalidate();
         }
-        self.next_scan = self.next_scan.min(now + DEBOUNCE);
+    }
+
+    pub fn update_geometry(&mut self, started: Instant, geometry: Option<Geometry>) {
+        if geometry.is_some() || !self.keep_layout_after_empty_scan(Instant::now()) {
+            self.geometry = geometry.map(|geometry| (started, geometry));
+            self.layout_deadline = None;
+        }
     }
 
     pub fn foreground_changed(&mut self) {
-        match foreground_is_fullscreen() {
-            Some(true) => self.invalidate(),
-            None => self.taskbar_changed(),
-            Some(false) if self.geometry.is_none() => {
-                self.next_scan = self.next_scan.min(Instant::now());
+        if let Some((_, geometry)) = &self.geometry {
+            if geometry.can_show() {
+                self.restore_above_taskbar();
+            } else {
+                self.invalidate();
             }
-            Some(false) => self.restore_above_taskbar(),
         }
     }
 
@@ -236,9 +252,10 @@ impl Overlay {
         }
         // SAFETY: Change only our owned window's Z-order, leaving the shell and focus alone.
         unsafe {
-            let Ok(taskbar) = FindWindowW(TASKBAR_CLASS, None) else {
+            let Some((_, geometry)) = &self.geometry else {
                 return;
             };
+            let taskbar = geometry.taskbar.hwnd();
             let preceding = GetWindow(taskbar, GW_HWNDPREV).unwrap_or(HWND_TOPMOST);
             if preceding == self.window.0
                 || !IsWindowVisible(taskbar).as_bool()
@@ -259,8 +276,9 @@ impl Overlay {
     }
 
     fn hide(&mut self) {
-        MouseMenu::set_target(None);
+        MouseMenu::set_target(self.window.0, None);
         self.background = None;
+        self.appearance = None;
         if self.drawing.take().is_some() {
             // SAFETY: The widget window is still live and belongs to this UI thread.
             unsafe {
@@ -291,14 +309,18 @@ impl Overlay {
     }
 
     fn update_menu_target(&self) {
-        MouseMenu::set_target(self.drawing.zip(self.geometry.as_ref()).map(
-            |(drawing, (_, geometry))| Target {
-                owner: self.owner,
-                window: self.window.0,
-                area: drawing.region,
-                bar: geometry.bar,
-            },
-        ));
+        MouseMenu::set_target(
+            self.window.0,
+            self.drawing
+                .zip(self.geometry.as_ref())
+                .map(|(drawing, (_, geometry))| Target {
+                    owner: self.owner,
+                    window: self.window.0,
+                    area: drawing.region,
+                    bar: geometry.bar,
+                    taskbar: geometry.taskbar,
+                }),
+        );
     }
 
     pub fn taskbar_is_dark(&self) -> Option<bool> {
@@ -316,50 +338,55 @@ impl Overlay {
     pub fn tick(
         &mut self,
         tokens: &Tokens,
-        palette: Palette,
+        appearance: ResolvedTheme,
+        config: WidgetConfig,
         limits: [(Option<RemainingPercent>, LimitBand); 2],
         connection: Connection,
+        details: Details,
     ) {
+        let palette = appearance.palette;
         let now = Instant::now();
-        match self.scanner.result() {
-            Ok((started, geometry)) => {
-                self.pending = false;
-                if started < self.changed {
-                    self.next_scan = self.next_scan.min(now + DEBOUNCE);
-                } else if geometry.is_some() || !self.keep_layout_after_empty_scan(now) {
-                    self.geometry = geometry.map(|geometry| (started, geometry));
-                    self.layout_deadline = None;
-                }
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.geometry = None;
-                self.hide();
-                return;
-            }
-            Err(TryRecvError::Empty) => {}
-        }
-        if !self.pending && now >= self.next_scan {
-            self.pending = self.scanner.request();
-            self.next_scan = now + INTERVAL;
+        if self
+            .geometry
+            .as_ref()
+            .is_some_and(|(_, geometry)| !geometry.taskbar.current(geometry.bar))
+        {
+            self.invalidate();
+            return;
         }
         let geometry_expired = self.geometry.as_ref().is_some_and(|(started, _)| {
             now.duration_since(*started) >= MAX_AGE
                 || self.layout_deadline.is_some_and(|deadline| now >= deadline)
         });
-        let keep_drawing = geometry_expired && self.taskbar_focus_if_in_place() == Some(true);
-        let candidate = self.geometry.as_ref().and_then(|(_, g)| {
-            if geometry_expired && !keep_drawing {
-                return None;
+        if geometry_expired {
+            if self.taskbar_focus_if_in_place() == Some(true) {
+                self.restore_above_taskbar();
+                self.update_menu_target();
+            } else {
+                self.hide();
             }
-            let region = place_widget(
-                &tokens.widget,
-                g.dpi,
-                g.bar,
-                g.group,
-                g.tray,
-                &g.occupied,
-                self.position,
-            )?;
+            return;
+        }
+        if self.layout_deadline.is_some() {
+            // While Explorer reflows, keep the current hit region until a new
+            // scan confirms the gap. A style change cannot move it in this interval.
+            self.restore_above_taskbar();
+            self.update_menu_target();
+            return;
+        }
+        let candidate = self.geometry.as_ref().and_then(|(_, g)| {
+            let (variant, region) = tokens.widget.variants(config).find_map(|variant| {
+                let region = place_widget(
+                    variant.dimensions,
+                    g.dpi,
+                    g.bar,
+                    g.group,
+                    g.tray,
+                    &g.occupied,
+                    self.position,
+                )?;
+                Some((variant, region))
+            })?;
             Some(Drawing {
                 region,
                 dpi: g.dpi,
@@ -367,10 +394,18 @@ impl Overlay {
                 limits,
                 connection,
                 interaction: pointer(region),
+                variant,
+                details: if matches!(variant.style, WidgetStyle::Extended | WidgetStyle::TrendBar) {
+                    details
+                } else {
+                    Details::default()
+                },
             })
         });
-        // Palette changes invalidate the surface. Reuse the resolved palette while the frame is unchanged.
-        if self.drawing.map(|old| Drawing { palette, ..old }) == candidate {
+        // A palette-only change reuses the verified geometry and its background samples.
+        if self.appearance == Some(appearance)
+            && self.drawing.map(|old| Drawing { palette, ..old }) == candidate
+        {
             self.restore_above_taskbar();
             self.update_menu_target();
             return;
@@ -382,11 +417,13 @@ impl Overlay {
         let same_surface = self.drawing.is_some_and(|old| old.same_surface(candidate));
         if !same_surface {
             self.hide();
-            self.background = taskbar_background(candidate.region);
+            self.background = self.geometry.as_ref().and_then(|(_, geometry)| {
+                taskbar_background(geometry.taskbar.hwnd(), candidate.region)
+            });
         }
         let Some(palette) = self
             .background
-            .and_then(|background| readable_palette(candidate, background, &tokens.themes))
+            .and_then(|background| readable_palette(candidate, background, appearance.alternative))
         else {
             self.hide();
             return;
@@ -403,6 +440,7 @@ impl Overlay {
             }
         }
         self.drawing = Some(candidate);
+        self.appearance = Some(appearance);
         self.restore_above_taskbar();
         self.update_menu_target();
     }
@@ -411,23 +449,25 @@ impl Overlay {
         match self.taskbar_focus_if_in_place() {
             // Explorer can withhold UI Automation geometry throughout its context menu.
             Some(true) => true,
-            Some(false) if layout_grace_active(&mut self.layout_deadline, now) => {
-                self.next_scan = now;
-                true
-            }
+            Some(false) if layout_grace_active(&mut self.layout_deadline, now) => true,
             _ => false,
         }
     }
 
     fn taskbar_focus_if_in_place(&self) -> Option<bool> {
         self.drawing?;
-        taskbar_focus_if_in_place(self.geometry.as_ref()?.1.bar)
+        let geometry = &self.geometry.as_ref()?.1;
+        if geometry.primary {
+            taskbar_focus_if_in_place(geometry)
+        } else {
+            None
+        }
     }
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
-        MouseMenu::set_target(None);
+        MouseMenu::set_target(self.window.0, None);
     }
 }
 
@@ -450,7 +490,7 @@ impl Drop for Screen {
     }
 }
 
-struct Memory(HDC);
+pub(super) struct Memory(pub HDC);
 
 impl Drop for Memory {
     fn drop(&mut self) {
@@ -472,10 +512,10 @@ impl Drop for Object {
     }
 }
 
-struct Selected(HDC, HGDIOBJ);
+pub(super) struct Selected(HDC, HGDIOBJ);
 
 impl Selected {
-    fn new(dc: &Memory, object: HGDIOBJ) -> Option<Self> {
+    pub(super) fn new(dc: &Memory, object: HGDIOBJ) -> Option<Self> {
         // SAFETY: Callers supply a live DC and keep the selected object alive until restore.
         let previous = unsafe { SelectObject(dc.0, object) };
         (!previous.is_invalid()).then_some(Self(dc.0, previous))
@@ -491,11 +531,10 @@ impl Drop for Selected {
     }
 }
 
-fn taskbar_background(region: Rect) -> Option<[Rgb; 5]> {
+fn taskbar_background(taskbar: HWND, region: Rect) -> Option<[Rgb; 5]> {
     let screen = Screen::acquire()?;
     // SAFETY: The samples are inside the proposed rectangle. The widget is hidden.
     unsafe {
-        let taskbar = FindWindowW(TASKBAR_CLASS, None).ok()?;
         let left = region.left + 2;
         let right = region.right - 3;
         let top = region.top + 2;
@@ -521,17 +560,15 @@ fn taskbar_background(region: Rect) -> Option<[Rgb; 5]> {
     }
 }
 
-fn readable_palette(drawing: Drawing, samples: [Rgb; 5], themes: &Themes) -> Option<Palette> {
+fn readable_palette(
+    drawing: Drawing,
+    samples: [Rgb; 5],
+    alternative: Option<Palette>,
+) -> Option<Palette> {
     if readable(drawing, samples) {
         return Some(drawing.palette);
     }
-    let palette = if drawing.palette == themes.light {
-        themes.dark
-    } else if drawing.palette == themes.dark {
-        themes.light
-    } else {
-        return None;
-    };
+    let palette = alternative?;
     readable(Drawing { palette, ..drawing }, samples).then_some(palette)
 }
 
@@ -543,12 +580,12 @@ fn readable(drawing: Drawing, samples: [Rgb; 5]) -> bool {
         {
             return false;
         }
-        for (_, band) in drawing.limits {
-            let minimum = match band {
-                LimitBand::Exhausted | LimitBand::Unknown => 4.5,
+        for (value, band) in drawing.limits {
+            let minimum = match (drawing.variant.style, band) {
+                (WidgetStyle::Minimal, _) | (_, LimitBand::Exhausted | LimitBand::Unknown) => 4.5,
                 _ => 3.0,
             };
-            if contrast(background, drawing.palette.band(band)) < minimum {
+            if contrast(background, limit_color(drawing.palette, value, band)) < minimum {
                 return false;
             }
         }
@@ -556,28 +593,123 @@ fn readable(drawing: Drawing, samples: [Rgb; 5]) -> bool {
     true
 }
 
-fn contrast(a: Rgb, b: Rgb) -> f64 {
-    let channel = |byte: u8| {
-        let value = f64::from(byte) / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let light = |Rgb(red, green, blue)| {
-        0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue) + 0.05
-    };
-    let (a, b) = (light(a), light(b));
-    a.max(b) / a.min(b)
+fn limit_color(palette: Palette, value: Option<RemainingPercent>, band: LimitBand) -> Rgb {
+    if band == LimitBand::Unknown && value.is_some() {
+        palette.stale
+    } else {
+        palette.band(band)
+    }
 }
 
 fn paint(hwnd: HWND, widget: &Widget, font: &Font, drawing: Drawing) -> Option<()> {
+    render_surface(widget, font, drawing, |screen, dc, size| {
+        // SAFETY: The layered window copies from the selected DIB synchronously.
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                Some(screen),
+                Some(&POINT {
+                    x: drawing.region.left,
+                    y: drawing.region.top,
+                }),
+                Some(&size),
+                Some(dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                    BlendFlags: 0,
+                }),
+                ULW_ALPHA,
+            )
+            .ok()
+        }
+    })
+}
+
+pub(super) struct PreviewFrame {
+    pub origin: POINT,
+    pub dpi: u32,
+    pub theme: crate::ui::ResolvedTheme,
+    pub background: Rgb,
+    pub limits: [(Option<RemainingPercent>, LimitBand); 2],
+    pub connection: Connection,
+    pub variant: Variant,
+    pub details: Details,
+}
+
+pub(super) fn paint_preview(
+    dc: HDC,
+    tokens: &crate::ui::Tokens,
+    frame: PreviewFrame,
+) -> Option<()> {
+    let (width, height) = frame.variant.dimensions;
+    let mut drawing = Drawing {
+        region: Rect {
+            left: 0,
+            top: 0,
+            right: px(width, frame.dpi),
+            bottom: px(height, frame.dpi),
+        },
+        dpi: frame.dpi,
+        palette: frame.theme.palette,
+        limits: frame.limits,
+        connection: frame.connection,
+        interaction: Interaction::Idle,
+        variant: frame.variant,
+        details: frame.details,
+    };
+    if !drawing.palette.high_contrast {
+        drawing.palette =
+            readable_palette(drawing, [frame.background; 5], frame.theme.alternative)?;
+    }
+    render_surface(&tokens.widget, &tokens.font, drawing, |_, source, size| {
+        // SAFETY: Both DCs are live. The source rectangle fits a premultiplied BGRA DIB.
+        unsafe {
+            AlphaBlend(
+                dc,
+                frame.origin.x,
+                frame.origin.y,
+                size.cx,
+                size.cy,
+                source,
+                0,
+                0,
+                size.cx,
+                size.cy,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                    BlendFlags: 0,
+                },
+            )
+            .as_bool()
+            .then_some(())
+        }
+    })
+}
+
+fn render_surface(
+    widget: &Widget,
+    font: &Font,
+    drawing: Drawing,
+    output: impl FnOnce(HDC, HDC, SIZE) -> Option<()>,
+) -> Option<()> {
     let screen = Screen::acquire()?;
     let width = drawing.region.width();
     let height = drawing.region.height();
     let palette = drawing.palette;
     let scale = |value| px(value, drawing.dpi) * SAMPLES;
+    let scale_rect = |rect: Rect| Rect {
+        left: scale(rect.left),
+        right: scale(rect.right),
+        top: scale(rect.top),
+        bottom: scale(rect.bottom),
+    };
+    let layout = Layout::new(drawing.variant, widget);
     let sample_width = width * SAMPLES;
     let sample_height = height * SAMPLES;
     let mut keys = (1..=16).map(|n| Rgb(1, 2, n)).filter(|color| {
@@ -588,7 +720,9 @@ fn paint(hwnd: HWND, widget: &Widget, font: &Font, drawing: Drawing) -> Option<(
             palette.healthy,
             palette.warning,
             palette.critical,
+            palette.exhausted,
             palette.unknown,
+            palette.stale,
         ]
         .contains(color)
     });
@@ -596,7 +730,7 @@ fn paint(hwnd: HWND, widget: &Widget, font: &Font, drawing: Drawing) -> Option<(
     let shading = keys.next()?;
     let opacity = drawing.interaction.opacity(widget);
     // SAFETY: The DIB is top-down BGRA and exactly sample_width×sample_height×4 bytes. GDI selections
-    // are restored before destruction. The layered window copies the pixels synchronously.
+    // are restored before destruction. The output callback borrows the live DCs synchronously.
     unsafe {
         let dc = Memory(CreateCompatibleDC(Some(screen.0)));
         if dc.0.is_invalid() {
@@ -639,24 +773,48 @@ fn paint(hwnd: HWND, widget: &Widget, font: &Font, drawing: Drawing) -> Option<(
         let _ = GdiFlush();
         let pixels =
             slice::from_raw_parts_mut(bits, sample_width as usize * sample_height as usize);
-        for (index, (value, band)) in drawing.limits.into_iter().enumerate() {
-            let row = 8 + index as i32 * 18;
-            let track = Rect {
-                left: scale(28),
-                top: scale(row),
-                right: scale(28 + widget.track_width),
-                bottom: scale(row + widget.track_height),
-            };
-            round_track(pixels, sample_width as usize, track, palette.track);
-            let fill = fill_length(track.width() / SAMPLES, value) * SAMPLES;
+        for (row, (value, band)) in layout.rows.iter().zip(drawing.limits) {
+            let stride = sample_width as usize;
+            if let Graphic::Bar(bounds) = row.graphic {
+                let track = scale_rect(bounds);
+                round_track(pixels, stride, track, palette.track);
+                let fill = fill_length(track.width() / SAMPLES, value) * SAMPLES;
+                round_track(
+                    pixels,
+                    stride,
+                    Rect {
+                        right: track.left + fill,
+                        ..track
+                    },
+                    limit_color(palette, value, band),
+                );
+            }
+            for mark in 0..palette.limit_mark(band) as i32 {
+                let (left, top) = row.marker;
+                let (left, top) = if drawing.variant.style == WidgetStyle::Minimal {
+                    (left - mark * 4, top)
+                } else {
+                    (left, top + mark * 4)
+                };
+                round_track(
+                    pixels,
+                    stride,
+                    scale_rect(Rect {
+                        left,
+                        top,
+                        right: left + 3,
+                        bottom: top + 3,
+                    }),
+                    palette.text,
+                );
+            }
+        }
+        if let Some(bounds) = layout.separator {
             round_track(
                 pixels,
                 sample_width as usize,
-                Rect {
-                    right: track.left + fill,
-                    ..track
-                },
-                palette.band(band),
+                scale_rect(bounds),
+                palette.secondary,
             );
         }
         let tint = premultiplied(palette.text, opacity);
@@ -670,35 +828,40 @@ fn paint(hwnd: HWND, widget: &Widget, font: &Font, drawing: Drawing) -> Option<(
             }
         }
         downsample(pixels, sample_width as usize);
-        paint_text(&dc, screen.0, drawing, font, pixels)?;
-        UpdateLayeredWindow(
-            hwnd,
-            Some(screen.0),
-            Some(&POINT {
-                x: drawing.region.left,
-                y: drawing.region.top,
-            }),
-            Some(&SIZE {
+        // The native-size image occupies the upper-left corner of the strided DIB.
+        let ring_stroke = (widget.ring_stroke * f64::from(drawing.dpi) / 96.0).max(2.0);
+        for (row, (value, band)) in layout.rows.iter().zip(drawing.limits) {
+            if let Graphic::Ring(bounds) = row.graphic {
+                let px = |dip| px(dip, drawing.dpi);
+                ring(
+                    pixels,
+                    sample_width as usize,
+                    Rect {
+                        left: px(bounds.left),
+                        top: px(bounds.top),
+                        right: px(bounds.right),
+                        bottom: px(bounds.bottom),
+                    },
+                    ring_stroke,
+                    value.map_or(0.0, RemainingPercent::fraction),
+                    palette.track,
+                    limit_color(palette, value, band),
+                );
+            }
+        }
+        paint_text(&dc, screen.0, drawing, &layout, widget, font, pixels)?;
+        output(
+            screen.0,
+            dc.0,
+            SIZE {
                 cx: width,
                 cy: height,
-            }),
-            Some(dc.0),
-            Some(&POINT::default()),
-            COLORREF(0),
-            Some(&BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            }),
-            ULW_ALPHA,
+            },
         )
-        .ok()?;
-        Some(())
     }
 }
 
-fn dib_section(dc: HDC, width: i32, height: i32) -> Option<(Object, *mut [u8; 4])> {
+pub(super) fn dib_section(dc: HDC, width: i32, height: i32) -> Option<(Object, *mut [u8; 4])> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -725,6 +888,8 @@ fn paint_text(
     dc: &Memory,
     screen: HDC,
     drawing: Drawing,
+    layout: &Layout,
+    widget: &Widget,
     font: &Font,
     pixels: &mut [[u8; 4]],
 ) -> Option<()> {
@@ -737,9 +902,26 @@ fn paint_text(
     let dark_text = contrast(palette.text, white) > contrast(palette.text, black);
     let (bitmap, bits) = dib_section(screen, width, height)?;
     let _bitmap = Selected::new(dc, bitmap.0)?;
+    let style = drawing.variant.style;
+    let compact = matches!(style, WidgetStyle::DualRing | WidgetStyle::Minimal);
     let label_font = widget_font(dc, font, font.widget_label, drawing.dpi)?;
-    let value_font = widget_font(dc, font, font.widget_value, drawing.dpi)?;
-    let mut layers = [(RECT::default(), palette.text); 4];
+    let (size, weight) = font.widget_value;
+    let fallback_sizes = if compact {
+        &widget.compact_value_sizes[..]
+    } else {
+        &widget.compact_value_sizes[..1]
+    };
+    let value_fonts = std::iter::once(size)
+        .chain(fallback_sizes.iter().copied())
+        .map(|size| widget_font(dc, font, (size, weight), drawing.dpi))
+        .collect::<Option<Vec<_>>>()?;
+    let detail = layout
+        .rows
+        .iter()
+        .any(|row| row.detail.is_some())
+        .then(|| widget_font(dc, font, (widget.detail_size, weight), drawing.dpi))
+        .flatten();
+    let mut layers = Vec::with_capacity(6);
     // SAFETY: GDI only draws to the selected mask DIB. After GdiFlush the mask and the
     // output are distinct initialized buffers, and all selected GDI objects are restored by RAII.
     unsafe {
@@ -757,49 +939,65 @@ fn paint_text(
         SetBkMode(dc.0, TRANSPARENT);
         SetTextColor(dc.0, colorref(if dark_text { black } else { white }));
         let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        for (index, (mut label, (value, band))) in
-            [[b'5' as u16, b'H' as u16], [b'7' as u16, b'D' as u16]]
-                .into_iter()
-                .zip(drawing.limits)
-                .enumerate()
-        {
-            let top = 4 + index as i32 * 18;
-            let mut label_box = RECT {
-                left: p(6),
-                top: p(top),
-                right: p(24),
-                bottom: p(top + 14),
+        let mut field = |bounds: Rect, text: &str, fonts: &[Object], ink, alignment| {
+            let mut text: Vec<_> = text.encode_utf16().collect();
+            let mut bounds = RECT {
+                left: p(bounds.left),
+                top: p(bounds.top),
+                right: p(bounds.right),
+                bottom: p(bounds.bottom),
             };
-            {
-                let _selected = Selected::new(dc, label_font.0)?;
-                DrawTextW(dc.0, &mut label, &mut label_box, flags);
+            for font in fonts {
+                let _selected = Selected::new(dc, font.0)?;
+                let mut measured = SIZE::default();
+                if GetTextExtentPoint32W(dc.0, &text, &mut measured).as_bool()
+                    && measured.cx <= bounds.right - bounds.left
+                {
+                    DrawTextW(dc.0, &mut text, &mut bounds, flags | alignment);
+                    layers.push((bounds, ink));
+                    return Some(());
+                }
             }
-            let mut value_box = RECT {
-                left: p(84),
-                right: p(118),
-                ..label_box
-            };
-            let mut text: Vec<_> = value_text(value, drawing.connection)
-                .encode_utf16()
-                .collect();
-            let _selected = Selected::new(dc, value_font.0)?;
-            let mut measured = SIZE::default();
-            let compact;
-            let _compact_selection = if GetTextExtentPoint32W(dc.0, &text, &mut measured).as_bool()
-                && measured.cx > value_box.right - value_box.left
-            {
-                compact = widget_font(dc, font, (12.0, font.widget_value.1), drawing.dpi)?;
-                Some(Selected::new(dc, compact.0)?)
-            } else {
-                None
-            };
-            DrawTextW(dc.0, &mut text, &mut value_box, flags | DT_RIGHT);
-            let digit_color = match band {
-                LimitBand::Unknown | LimitBand::Exhausted => palette.band(band),
+            None
+        };
+        let centered = style == WidgetStyle::DualRing;
+        for (index, (row, (value, band))) in layout.rows.iter().zip(drawing.limits).enumerate() {
+            field(
+                row.label,
+                ["5H", "7D"][index],
+                std::slice::from_ref(&label_font),
+                palette.secondary,
+                if centered { DT_CENTER } else { DT_LEFT },
+            )?;
+            let digit_color = match (style, band) {
+                (WidgetStyle::Minimal, _) | (_, LimitBand::Unknown | LimitBand::Exhausted) => {
+                    limit_color(palette, value, band)
+                }
                 _ => palette.text,
             };
-            layers[index * 2] = (label_box, palette.secondary);
-            layers[index * 2 + 1] = (value_box, digit_color);
+            field(
+                row.value,
+                &value_text(value, drawing.connection),
+                &value_fonts,
+                digit_color,
+                if centered { DT_CENTER } else { DT_RIGHT },
+            )?;
+            if let Some(bounds) = row.detail {
+                let (label, alignment) = if style == WidgetStyle::Extended {
+                    (
+                        reset_text(
+                            drawing.details.reset_minutes[index],
+                            drawing.details.locale,
+                            drawing.connection,
+                        ),
+                        DT_RIGHT,
+                    )
+                } else {
+                    (trend_text(drawing.details.trends[index]).into(), DT_CENTER)
+                };
+                let font = std::slice::from_ref(detail.as_ref()?);
+                field(bounds, &label, font, palette.secondary, alignment)?;
+            }
         }
         let _ = GdiFlush();
         let mask = slice::from_raw_parts(bits, (width * height) as usize);
@@ -821,11 +1019,55 @@ fn paint_text(
     Some(())
 }
 
+fn trend_text(trend: TrendDirection) -> &'static str {
+    match trend {
+        TrendDirection::Unknown => "·",
+        TrendDirection::Stable => "→",
+        TrendDirection::Decreasing => "↘",
+        TrendDirection::Accelerating => "⇊",
+        TrendDirection::Reset => "↺",
+    }
+}
+
+fn reset_text(minutes: Option<u64>, locale: Locale, connection: Connection) -> String {
+    let Some(minutes) = minutes else {
+        return match (connection, locale) {
+            (
+                Connection::Offline | Connection::Unauthorized | Connection::Unsupported,
+                Locale::Russian,
+            ) => "— сбой",
+            (
+                Connection::Offline | Connection::Unauthorized | Connection::Unsupported,
+                Locale::English,
+            ) => "— off",
+            _ => "—",
+        }
+        .into();
+    };
+    let (d, h, m) = match locale {
+        Locale::Russian => ("д", "ч", "м"),
+        Locale::English => ("d", "h", "m"),
+    };
+    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+        (days, _, _) if days > 99 => format!(">99{d}"),
+        (days, hours, _) if days > 0 => format!("{days}{d} {hours}{h}"),
+        (_, hours, minutes) if hours > 0 => format!("{hours}{h} {minutes}{m}"),
+        (_, _, minutes) => format!("{minutes}{m}"),
+    }
+}
+
 fn blend_mask(pixel: &mut [u8; 4], sample: [u8; 4], color: Rgb, dark_text: bool) {
-    // Average the ClearType channels into one coverage value for the transparent surface.
-    let light =
-        ((u16::from(sample[0]) + u16::from(sample[1]) + u16::from(sample[2]) + 1) / 3) as u8;
+    // Average the ClearType channels into one alpha value for the transparent surface.
+    let light = (sample[..3]
+        .iter()
+        .map(|&channel| u16::from(channel))
+        .sum::<u16>()
+        / 3) as u8;
     let coverage = if dark_text { 255 - light } else { light };
+    blend_coverage(pixel, color, coverage);
+}
+
+fn blend_coverage(pixel: &mut [u8; 4], color: Rgb, coverage: u8) {
     if coverage == 0 {
         return;
     }
@@ -845,6 +1087,60 @@ fn round_track(pixels: &mut [[u8; 4]], stride: usize, rect: Rect, color: Rgb) {
             if dx.max(0.0).powi(2) + dy.max(0.0).powi(2) <= radius * radius {
                 pixels[y as usize * stride + x as usize] = [color.2, color.1, color.0, 255];
             }
+        }
+    }
+}
+
+fn ring(
+    pixels: &mut [[u8; 4]],
+    stride: usize,
+    rect: Rect,
+    stroke: f64,
+    fraction: f64,
+    track: Rgb,
+    fill: Rgb,
+) {
+    let outer = f64::from(rect.width().min(rect.height())) / 2.0;
+    let inner = outer - stroke;
+    let centerline = (inner + outer) / 2.0;
+    let cap = outer - centerline;
+    let end = std::f64::consts::TAU * fraction;
+    let (end_x, end_y) = (end.sin() * centerline, -end.cos() * centerline);
+    let center_x = f64::from(rect.left + rect.right) / 2.0;
+    let center_y = f64::from(rect.top + rect.bottom) / 2.0;
+    for y in rect.top..rect.bottom {
+        for x in rect.left..rect.right {
+            let dx = f64::from(x) + 0.5 - center_x;
+            let dy = f64::from(y) + 0.5 - center_y;
+            let distance = dx.hypot(dy);
+            let coverage =
+                (outer - distance + 0.5).clamp(0.0, 1.0) * (distance - inner + 0.5).clamp(0.0, 1.0);
+            if coverage == 0.0 {
+                continue;
+            }
+            let arc = if fraction == 0.0 {
+                0.0
+            } else if dx.atan2(-dy).rem_euclid(std::f64::consts::TAU) <= end {
+                1.0
+            } else {
+                let tip_distance = dx
+                    .hypot(dy + centerline)
+                    .min((dx - end_x).hypot(dy - end_y));
+                (cap - tip_distance + 0.5).clamp(0.0, 1.0)
+            };
+            let mix = |track: u8, fill: u8| {
+                (f64::from(track) * (1.0 - arc) + f64::from(fill) * arc).round() as u8
+            };
+            let color = Rgb(
+                mix(track.0, fill.0),
+                mix(track.1, fill.1),
+                mix(track.2, fill.2),
+            );
+            blend_coverage(
+                &mut pixels[y as usize * stride + x as usize],
+                color,
+                (coverage * 255.0).round() as u8,
+            );
         }
     }
 }
@@ -920,13 +1216,166 @@ fn widget_font(dc: &Memory, font: &Font, (size, weight): (f32, u16), dpi: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::WidgetSize;
+
+    #[test]
+    fn ring_endpoints_and_clockwise_direction_are_distinct() {
+        let track = Rgb(68, 68, 68);
+        let fill = Rgb(255, 255, 255);
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 32,
+            bottom: 32,
+        };
+        let render = |fraction| {
+            let mut pixels = [[0; 4]; 32 * 32];
+            ring(&mut pixels, 32, rect, 4.0, fraction, track, fill);
+            pixels
+        };
+        assert!(render(0.0).iter().all(|pixel| pixel[0] != 255));
+        assert!(render(1.0).iter().any(|pixel| pixel[0] == 255));
+        assert!(render(1.0).iter().all(|pixel| pixel[0] == pixel[3]));
+        let quarter = render(0.25);
+        assert_eq!(quarter[2 * 32 + 16][0], 255);
+        assert_eq!(quarter[16 * 32 + 30][0], 255);
+        assert_eq!(quarter[30 * 32 + 16][0], 68);
+        assert_eq!(quarter[16 * 32 + 2][0], 68);
+    }
+
+    #[test]
+    fn ring_edges_keep_fractional_coverage_at_native_dpi() {
+        let tokens = Tokens::load().unwrap();
+        for (dpi, inner_edge, alpha) in [(96, 33, 130), (120, 41, 32)] {
+            let diameter = px(36, dpi);
+            let stride = (diameter * SAMPLES) as usize;
+            let mut pixels = vec![[0; 4]; stride * diameter as usize];
+            let ink = Rgb(255, 255, 255);
+            ring(
+                &mut pixels,
+                stride,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: diameter,
+                    bottom: diameter,
+                },
+                tokens.widget.ring_stroke * f64::from(dpi) / 96.0,
+                1.0,
+                ink,
+                ink,
+            );
+            let row = (diameter as usize / 2) * stride;
+            assert_eq!(pixels[row + inner_edge - 1], [0; 4]);
+            assert_eq!(pixels[row + inner_edge], [alpha; 4]);
+            assert_eq!(pixels[row + inner_edge + 1], [255; 4]);
+        }
+    }
+
+    #[test]
+    fn widget_sizes_fit_long_values_in_both_languages() {
+        let tokens = Tokens::load().unwrap();
+        let dc = Memory(unsafe { CreateCompatibleDC(None) });
+        assert!(!dc.0.is_invalid());
+        for style in [
+            WidgetStyle::DualBar,
+            WidgetStyle::DualRing,
+            WidgetStyle::Minimal,
+            WidgetStyle::Extended,
+            WidgetStyle::TrendBar,
+        ] {
+            let settings = WidgetConfig {
+                style,
+                size: WidgetSize::Auto,
+                allow_style_fallback: false,
+                ..Default::default()
+            };
+            for variant in tokens.widget.variants(settings) {
+                for dpi in [96, 120, 144, 168, 192, 240] {
+                    let (width, height) =
+                        (px(variant.dimensions.0, dpi), px(variant.dimensions.1, dpi));
+                    let region = Rect {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    };
+                    let layout = Layout::new(variant, &tokens.widget);
+                    for locale in [Locale::Russian, Locale::English] {
+                        let drawing = Drawing {
+                            region,
+                            dpi,
+                            palette: tokens.themes.dark,
+                            limits: [
+                                (RemainingPercent::new(100.0), LimitBand::Healthy),
+                                (RemainingPercent::new(0.5), LimitBand::Critical),
+                            ],
+                            connection: Connection::Online,
+                            interaction: Interaction::Idle,
+                            variant,
+                            details: Details {
+                                locale,
+                                reset_minutes: [Some(23 * 60 + 59), Some(99 * 1440 + 23 * 60)],
+                                trends: [TrendDirection::Accelerating, TrendDirection::Reset],
+                            },
+                        };
+                        let stride = (width * SAMPLES) as usize;
+                        let mut pixels = vec![[0; 4]; stride * height as usize];
+                        assert!(
+                            paint_text(
+                                &dc,
+                                dc.0,
+                                drawing,
+                                &layout,
+                                &tokens.widget,
+                                &tokens.font,
+                                &mut pixels
+                            )
+                            .is_some(),
+                            "{style:?}, {:?}, {locale:?}, {dpi} DPI",
+                            variant.size
+                        );
+                        for row in &layout.rows {
+                            for field in [row.label, row.value] {
+                                let ink = (px(field.top, dpi)..px(field.bottom, dpi)).any(|y| {
+                                    (px(field.left, dpi)..px(field.right, dpi))
+                                        .any(|x| pixels[y as usize * stride + x as usize][3] > 0)
+                                });
+                                assert!(ink);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extended_countdown_uses_compact_time_and_unknown_status() {
+        assert_eq!(
+            reset_text(Some(135), Locale::Russian, Connection::Online),
+            "2ч 15м"
+        );
+        assert_eq!(
+            reset_text(Some(3 * 1440 + 8 * 60), Locale::English, Connection::Online),
+            "3d 8h"
+        );
+        assert_eq!(reset_text(None, Locale::Russian, Connection::Online), "—");
+        assert_eq!(
+            reset_text(None, Locale::English, Connection::Offline),
+            "— off"
+        );
+    }
 
     #[test]
     fn empty_layout_retries_do_not_extend_the_grace_period() {
         let now = Instant::now();
         let mut deadline = None;
         assert!(layout_grace_active(&mut deadline, now));
-        assert!(layout_grace_active(&mut deadline, now + DEBOUNCE));
+        assert!(layout_grace_active(
+            &mut deadline,
+            now + Duration::from_millis(150)
+        ));
         assert!(!layout_grace_active(&mut deadline, now + LAYOUT_GRACE));
         assert_eq!(deadline, Some(now + LAYOUT_GRACE));
     }
@@ -956,17 +1405,35 @@ mod tests {
                 limits: [(None, band); 2],
                 connection: Connection::Online,
                 interaction: Interaction::Idle,
+                variant: tokens
+                    .widget
+                    .variants(WidgetConfig::default())
+                    .next()
+                    .unwrap(),
+                details: Details::default(),
             };
-            assert!(readable_palette(drawing, dark, themes) == Some(themes.dark));
-            assert!(readable_palette(drawing, light, themes) == Some(themes.light));
+            assert_eq!(
+                readable_palette(drawing, dark, Some(themes.dark)),
+                Some(themes.dark)
+            );
+            assert_eq!(
+                readable_palette(drawing, light, Some(themes.dark)),
+                Some(themes.light)
+            );
             drawing.palette = themes.dark;
-            assert!(readable_palette(drawing, light, themes) == Some(themes.light));
-            assert!(readable_palette(drawing, dark, themes) == Some(themes.dark));
+            assert_eq!(
+                readable_palette(drawing, light, Some(themes.light)),
+                Some(themes.light)
+            );
+            assert_eq!(
+                readable_palette(drawing, dark, Some(themes.light)),
+                Some(themes.dark)
+            );
             let mut mixed = light;
             mixed[0] = dark[0];
-            assert!(readable_palette(drawing, mixed, themes).is_none());
+            assert!(readable_palette(drawing, mixed, Some(themes.light)).is_none());
             drawing.palette.text = Rgb(1, 2, 3);
-            assert!(readable_palette(drawing, dark, themes).is_none());
+            assert!(readable_palette(drawing, dark, None).is_none());
         }
     }
 
@@ -1002,13 +1469,13 @@ mod tests {
     }
 
     #[test]
-    fn cleartype_mask_blends_themed_ink_without_colored_fringes() {
+    fn glyph_mask_blends_themed_ink_without_colored_fringes() {
         let base = [25, 25, 25, 64];
         let mut light_ink = base;
         let mut dark_ink = base;
         let color = Rgb(200, 100, 50);
-        blend_mask(&mut light_ink, [255, 128, 0, 0], color, false);
-        blend_mask(&mut dark_ink, [0, 127, 255, 0], color, true);
+        blend_mask(&mut light_ink, [255, 129, 0, 0], color, false);
+        blend_mask(&mut dark_ink, [0, 126, 255, 0], color, true);
         assert_eq!(light_ink, [37, 62, 112, 160]);
         assert_eq!(dark_ink, light_ink);
         blend_mask(&mut light_ink, [0; 4], color, false);
@@ -1058,13 +1525,12 @@ mod tests {
     }
 
     #[test]
-    fn cleartype_text_stays_in_the_four_fields_of_the_strided_surface() {
+    fn widget_text_stays_in_the_four_fields_of_the_strided_surface() {
         let tokens = Tokens::load().unwrap();
         // SAFETY: This offscreen DC and its temporary bitmap belong to the test thread.
         let dc = Memory(unsafe { CreateCompatibleDC(None) });
         assert!(!dc.0.is_invalid());
-        let width = tokens.widget.width;
-        let height = tokens.widget.height;
+        let (width, height) = tokens.widget.dual_bar_size();
         let stride = (width * SAMPLES) as usize;
         for palette in [tokens.themes.dark, tokens.themes.light] {
             let mut pixels = vec![[0; 4]; stride * height as usize];
@@ -1083,8 +1549,23 @@ mod tests {
                 ],
                 connection: Connection::Online,
                 interaction: Interaction::Idle,
+                variant: tokens
+                    .widget
+                    .variants(WidgetConfig::default())
+                    .next()
+                    .unwrap(),
+                details: Details::default(),
             };
-            paint_text(&dc, dc.0, drawing, &tokens.font, &mut pixels).unwrap();
+            paint_text(
+                &dc,
+                dc.0,
+                drawing,
+                &Layout::new(drawing.variant, &tokens.widget),
+                &tokens.widget,
+                &tokens.font,
+                &mut pixels,
+            )
+            .unwrap();
             let mut visible = [false; 4];
             for (y, row) in pixels.chunks_exact(stride).enumerate() {
                 for (x, _) in row.iter().enumerate().filter(|(_, pixel)| pixel[3] > 0) {
@@ -1178,7 +1659,8 @@ mod tests {
             );
             let tokens = Tokens::load().unwrap();
             for dpi in [96, 120, 144, 192] {
-                let size = (px(tokens.widget.width, dpi), px(tokens.widget.height, dpi));
+                let (width, height) = tokens.widget.dual_bar_size();
+                let size = (px(width, dpi), px(height, dpi));
                 let drawing = Drawing {
                     region: Rect {
                         left: 0,
@@ -1194,6 +1676,12 @@ mod tests {
                     ],
                     connection: Connection::Online,
                     interaction: Interaction::Hover,
+                    variant: tokens
+                        .widget
+                        .variants(WidgetConfig::default())
+                        .next()
+                        .unwrap(),
+                    details: Details::default(),
                 };
                 let updated = Drawing {
                     limits: [
@@ -1234,11 +1722,28 @@ mod tests {
 
         let tokens = Tokens::load().unwrap();
         let mut overlay = Overlay::new(HWND::default(), None).unwrap();
-        assert!(overlay.scanner.request());
+        use crate::platform::taskbar::{ScanRequest, Scanner};
+        use std::sync::mpsc::TryRecvError;
+        let scanner = Scanner::start().unwrap();
+        assert!(scanner.request(ScanRequest {
+            generation: 0,
+            discover: true,
+            secondary: false
+        }));
         let deadline = Instant::now() + Duration::from_secs(2);
         let (started, geometry) = loop {
-            match overlay.scanner.result() {
-                Ok((started, Some(geometry))) => break (started, geometry),
+            match scanner.result() {
+                Ok(scan) => {
+                    break (
+                        scan.started,
+                        scan.displays
+                            .into_iter()
+                            .find(|item| item.display.primary)
+                            .unwrap()
+                            .geometry
+                            .unwrap(),
+                    );
+                }
                 Err(TryRecvError::Empty) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -1253,7 +1758,7 @@ mod tests {
         .into_iter()
         .find_map(|position| {
             place_widget(
-                &tokens.widget,
+                tokens.widget.dual_bar_size(),
                 geometry.dpi,
                 geometry.bar,
                 geometry.group,
@@ -1270,6 +1775,12 @@ mod tests {
             limits: [(None, LimitBand::Unknown); 2],
             connection: Connection::Online,
             interaction: Interaction::Hover,
+            variant: tokens
+                .widget
+                .variants(WidgetConfig::default())
+                .next()
+                .unwrap(),
+            details: Details::default(),
         };
         assert_eq!(
             paint(overlay.window.0, &tokens.widget, &tokens.font, drawing),

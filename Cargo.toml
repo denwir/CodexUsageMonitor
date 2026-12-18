@@ -1,6 +1,6 @@
 [package]
 name = "codex-usage-monitor"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -20,6 +20,7 @@ tempfile = "3"
 windows-numerics = "0.101"
 windows = { version = "0.101", features = [
     "UI_ViewManagement",
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",

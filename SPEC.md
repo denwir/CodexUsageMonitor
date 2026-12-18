@@ -13,8 +13,10 @@ Always-visible remaining Codex limits without opening Codex Desktop. Single user
 - F09: portable EXE; configuration beside EXE when explicitly portable and writable, otherwise LocalAppData/CodexUsageMonitor. Atomic writes, no credentials. Corrupt config falls back with diagnostic. Cache stores only normalized limits and timestamps; never mix accounts.
 - F10: record live confirmed observations in local SQLite by account and workspace scope. Keep 7, 30 or 90 days. Support disabling collection and clearing history explicitly.
 - F11: calculate per-window forecast, confidence, burn rate and remaining budget from fresh samples. Usage Pace requires a confirmed window start and duration.
-- F12: render a 380×520 DIP Smart Monitor popup with 1h and 24h step charts, confirmed reset markers and gaps. Offer a 340×332 DIP compact layout and automatic compact fallback.
+- F12: offer Compact 340×332 DIP, Standard 400×560 DIP. Standard supports 1h and 24h step charts with confirmed resets and gaps, a prioritized Smart Insight, and a weekly budget that preserves independently known fields. Fit the selected or a smaller allowed layout to the anchor monitor work area without saving a temporary fallback.
 - F13: send configurable threshold, exhaustion, reset, forecast, pace, spike and connection notifications. Persist deduplication and support local quiet hours and do-not-disturb settings.
+- F14: provide five widget styles, S/M/L/Auto sizes and six color schemes. Settings hold a draft and use synthetic previews. Apply validated preferences in the current session after saving.
+- F15: support Primary, Selected, All and Custom placement. Match individual overrides to an unambiguous active display identity. Verify taskbar bounds per display and preserve access through the tray when placement is unavailable.
 ## Nonfunctional goals
 UI working set <=20 MiB excluding provider; total process tree measured separately. Idle CPU <=0.1% averaged over 5 minutes on reference PC; UI ready <=500 ms excluding network; EXE <=5 MiB stretch target. No busy polling or repaint when unchanged. Record hardware, build, DPI, measurement method. Targets may be revised after M0 evidence.
 ## Out of scope

@@ -21,8 +21,11 @@ use windows::{
 };
 
 use crate::{
-    config::{DoNotDisturb, Mode, PopupMode, UiConfig, WidgetPosition},
-    ui::{ContextMenu, MenuColors, Palette, Tokens, px},
+    config::{
+        ColorScheme, DashboardMode, DoNotDisturb, Mode, MonitorMode, MonitorPosition, UiConfig,
+        WidgetPosition, WidgetSize, WidgetStyle,
+    },
+    ui::{ContextMenu, MenuColors, Palette, Rgb, Tokens, px},
 };
 
 use super::{
@@ -36,12 +39,34 @@ const ICON_FACES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
 pub(in crate::platform) const TOGGLE_WIDGET: usize = 1100;
 const FIRST_POSITION: usize = 1101;
 const COMPACT: usize = 1106;
-const EXPANDED: usize = 1107;
+const STANDARD: usize = 1107;
 const DND_OFF: usize = 1108;
 const DND_HOUR: usize = 1109;
 const DND_FOUR_HOURS: usize = 1110;
 const DND_TOMORROW: usize = 1111;
 const DND_MANUAL: usize = 1112;
+const FIRST_STYLE: usize = 1113;
+const FIRST_SIZE: usize = 1118;
+const ADAPT_SIZE: usize = 1122;
+const ALLOW_FALLBACK: usize = 1123;
+const FIRST_SCHEME: usize = 1129;
+const MONITOR_PRIMARY: usize = 1125;
+const MONITOR_SELECTED: usize = 1126;
+const MONITOR_ALL: usize = 1127;
+pub(in crate::platform) const MONITOR_SETTINGS: usize = 1128;
+const STYLES: [(WidgetStyle, &str); 5] = [
+    (WidgetStyle::DualBar, "Dual Bar"),
+    (WidgetStyle::DualRing, "Dual Ring"),
+    (WidgetStyle::Minimal, "Minimal"),
+    (WidgetStyle::Extended, "Extended"),
+    (WidgetStyle::TrendBar, "Trend Bar"),
+];
+const SIZES: [(WidgetSize, &str, &str); 4] = [
+    (WidgetSize::Auto, "Авто", "Auto"),
+    (WidgetSize::Small, "S", "S"),
+    (WidgetSize::Medium, "M", "M"),
+    (WidgetSize::Large, "L", "L"),
+];
 const POSITIONS: [(Option<WidgetPosition>, &str, &str); 5] = [
     (None, "Автоматически", "Automatic"),
     (Some(WidgetPosition::Left), "Слева", "Left"),
@@ -59,31 +84,99 @@ const POSITIONS: [(Option<WidgetPosition>, &str, &str); 5] = [
 ];
 
 pub(in crate::platform) fn widget_selection(ui: &mut UiConfig, id: usize) -> bool {
-    if id == TOGGLE_WIDGET {
-        ui.mode = if ui.mode == Mode::Auto {
-            Mode::Tray
-        } else {
-            Mode::Auto
-        };
-        true
-    } else if let Some((position, _, _)) = id
-        .checked_sub(FIRST_POSITION)
-        .and_then(|i| POSITIONS.get(i))
-    {
-        if ui.position == *position {
-            return false;
+    match id {
+        TOGGLE_WIDGET => {
+            ui.mode = if ui.mode == Mode::Auto {
+                Mode::Tray
+            } else {
+                Mode::Auto
+            };
+            true
         }
-        ui.position = *position;
-        true
-    } else {
-        false
+        ADAPT_SIZE => {
+            ui.widget.adaptive_size = !ui.widget.adaptive_size;
+            true
+        }
+        ALLOW_FALLBACK => {
+            ui.widget.allow_style_fallback = !ui.widget.allow_style_fallback;
+            true
+        }
+        _ => {
+            if let Some(&(position, _, _)) = id
+                .checked_sub(FIRST_POSITION)
+                .and_then(|i| POSITIONS.get(i))
+            {
+                position != std::mem::replace(&mut ui.position, position)
+            } else if let Some(&(style, _)) =
+                id.checked_sub(FIRST_STYLE).and_then(|i| STYLES.get(i))
+            {
+                style != std::mem::replace(&mut ui.widget.style, style)
+            } else if let Some(&(size, _, _)) =
+                id.checked_sub(FIRST_SIZE).and_then(|i| SIZES.get(i))
+            {
+                size != std::mem::replace(&mut ui.widget.size, size)
+            } else {
+                false
+            }
+        }
     }
 }
 
-pub(in crate::platform) fn popup_selection(id: usize) -> Option<PopupMode> {
+pub(in crate::platform) fn scheme_selection(id: usize) -> Option<ColorScheme> {
+    ColorScheme::ALL.get(id.checked_sub(FIRST_SCHEME)?).copied()
+}
+
+pub(in crate::platform) fn monitor_selection(id: usize) -> Option<MonitorMode> {
     match id {
-        COMPACT => Some(PopupMode::Compact),
-        EXPANDED => Some(PopupMode::Expanded),
+        MONITOR_PRIMARY => Some(MonitorMode::Primary),
+        MONITOR_SELECTED => Some(MonitorMode::Selected),
+        MONITOR_ALL => Some(MonitorMode::All),
+        _ => None,
+    }
+}
+
+pub(in crate::platform) fn widget_override_selection(
+    ui: &mut UiConfig,
+    monitor: &str,
+    id: usize,
+) -> bool {
+    let Some((widget, position)) = ui.monitors.widget_for(Some(monitor), false, ui) else {
+        return false;
+    };
+    let mut effective = ui.clone();
+    effective.widget = widget;
+    effective.position = position;
+    if !widget_selection(&mut effective, id) {
+        return false;
+    }
+    let rule = ui.monitors.overrides.entry(monitor.to_owned()).or_default();
+    match id {
+        TOGGLE_WIDGET => rule.enabled = false,
+        ADAPT_SIZE => rule.adaptive_size = Some(effective.widget.adaptive_size),
+        ALLOW_FALLBACK => rule.allow_style_fallback = Some(effective.widget.allow_style_fallback),
+        _ if (FIRST_STYLE..FIRST_STYLE + STYLES.len()).contains(&id) => {
+            rule.style = Some(effective.widget.style)
+        }
+        _ if (FIRST_SIZE..FIRST_SIZE + SIZES.len()).contains(&id) => {
+            rule.size = Some(effective.widget.size)
+        }
+        _ => {
+            rule.position = Some(match effective.position {
+                None => MonitorPosition::Auto,
+                Some(WidgetPosition::Left) => MonitorPosition::Left,
+                Some(WidgetPosition::Right) => MonitorPosition::Right,
+                Some(WidgetPosition::Before) => MonitorPosition::Before,
+                Some(WidgetPosition::Beside) => MonitorPosition::Beside,
+            })
+        }
+    }
+    true
+}
+
+pub(in crate::platform) fn popup_selection(id: usize) -> Option<DashboardMode> {
+    match id {
+        COMPACT => Some(DashboardMode::Compact),
+        STANDARD => Some(DashboardMode::Standard),
         _ => None,
     }
 }
@@ -132,9 +225,9 @@ pub(in crate::platform) struct Context<'a> {
     pub tokens: &'a Tokens,
     pub palette: Palette,
     pub ui: &'a UiConfig,
-    pub popup_mode: PopupMode,
     pub dnd: DoNotDisturb,
     pub can_save: bool,
+    pub can_change_widget: bool,
     pub saving: bool,
 }
 
@@ -162,7 +255,8 @@ struct Drawing {
     highlight: Object,
     line: Object,
     colors: MenuColors,
-    high_contrast: bool,
+    accent: Rgb,
+    on_highlight: Option<Rgb>,
     items: Vec<Item>,
 }
 
@@ -247,11 +341,7 @@ impl NativeMenu {
         let locale = &ctx.ui.locale;
         let tr = |ru, en| local(locale, ru, en);
         let tokens = &ctx.tokens.context_menu;
-        let colors = if ctx.palette == ctx.tokens.themes.dark {
-            tokens.dark
-        } else if ctx.palette == ctx.tokens.themes.light {
-            tokens.light
-        } else {
+        let colors = if ctx.palette.high_contrast {
             MenuColors {
                 background: ctx.palette.window,
                 hover: ctx.palette.accent,
@@ -259,6 +349,10 @@ impl NativeMenu {
                 disabled: ctx.palette.secondary,
                 separator: ctx.palette.border,
             }
+        } else if ctx.palette.dark {
+            tokens.dark
+        } else {
+            tokens.light
         };
         // SAFETY: All handles are created and used on the UI thread. A submenu transfers
         // ownership to its parent only after successful insertion. The root drops before the brushes.
@@ -309,17 +403,27 @@ impl NativeMenu {
                 highlight: brush(colors.hover)?,
                 line: brush(colors.separator)?,
                 colors,
-                high_contrast: ctx.palette != ctx.tokens.themes.dark
-                    && ctx.palette != ctx.tokens.themes.light,
+                accent: ctx.palette.accent,
+                on_highlight: ctx.palette.high_contrast.then_some(ctx.palette.on_accent),
                 items: Vec::new(),
             });
             let root = Menu(CreatePopupMenu()?);
             let widget = Menu(CreatePopupMenu()?);
+            let styles = Menu(CreatePopupMenu()?);
+            let sizes = Menu(CreatePopupMenu()?);
+            let positions = Menu(CreatePopupMenu()?);
             let smart = Menu(CreatePopupMenu()?);
             let dnd = Menu(CreatePopupMenu()?);
+            let monitors = Menu(CreatePopupMenu()?);
+            let schemes = Menu(CreatePopupMenu()?);
             let help = Menu(CreatePopupMenu()?);
             let enabled = if ctx.can_save {
                 MFS_ENABLED
+            } else {
+                MFS_DISABLED
+            };
+            let widget_enabled = if ctx.can_change_widget {
+                enabled
             } else {
                 MFS_DISABLED
             };
@@ -349,24 +453,91 @@ impl NativeMenu {
             add(
                 &widget,
                 TOGGLE_WIDGET,
-                tr("Показывать Dual Bar", "Show Dual Bar"),
+                tr("Показывать виджет", "Show widget"),
                 0,
-                enabled | checked(ctx.ui.mode == Mode::Auto),
+                widget_enabled | checked(ctx.ui.mode == Mode::Auto),
                 false,
                 None,
             )?;
             add(&widget, 0, "", 0, MFS_ENABLED, false, None)?;
-            for (index, &(position, ru, en)) in POSITIONS.iter().enumerate() {
+            for (index, &(style, name)) in STYLES.iter().enumerate() {
                 add(
-                    &widget,
-                    FIRST_POSITION + index,
-                    tr(ru, en),
+                    &styles,
+                    FIRST_STYLE + index,
+                    name,
                     0,
-                    enabled | checked(ctx.ui.position == position),
+                    widget_enabled | checked(ctx.ui.widget.style == style),
                     true,
                     None,
                 )?;
             }
+            add(
+                &widget,
+                0,
+                tr("Вариант", "Style"),
+                0,
+                MFS_ENABLED,
+                false,
+                Some(styles),
+            )?;
+            for (index, &(size, ru, en)) in SIZES.iter().enumerate() {
+                add(
+                    &sizes,
+                    FIRST_SIZE + index,
+                    tr(ru, en),
+                    0,
+                    widget_enabled | checked(ctx.ui.widget.size == size),
+                    true,
+                    None,
+                )?;
+            }
+            add(
+                &widget,
+                0,
+                tr("Размер", "Size"),
+                0,
+                MFS_ENABLED,
+                false,
+                Some(sizes),
+            )?;
+            for (index, &(position, ru, en)) in POSITIONS.iter().enumerate() {
+                add(
+                    &positions,
+                    FIRST_POSITION + index,
+                    tr(ru, en),
+                    0,
+                    widget_enabled | checked(ctx.ui.position == position),
+                    true,
+                    None,
+                )?;
+            }
+            add(
+                &widget,
+                0,
+                tr("Положение", "Position"),
+                0,
+                MFS_ENABLED,
+                false,
+                Some(positions),
+            )?;
+            add(
+                &widget,
+                ADAPT_SIZE,
+                tr("Уменьшать размер", "Allow smaller sizes"),
+                0,
+                widget_enabled | checked(ctx.ui.widget.adaptive_size),
+                false,
+                None,
+            )?;
+            add(
+                &widget,
+                ALLOW_FALLBACK,
+                tr("Переходить на Minimal", "Allow Minimal fallback"),
+                0,
+                widget_enabled | checked(ctx.ui.widget.allow_style_fallback),
+                false,
+                None,
+            )?;
             add(
                 &root,
                 0,
@@ -381,27 +552,85 @@ impl NativeMenu {
                 COMPACT,
                 tr("Компактная панель", "Compact panel"),
                 0,
-                enabled | checked(ctx.popup_mode == PopupMode::Compact),
+                enabled | checked(ctx.ui.dashboard.mode == DashboardMode::Compact),
                 true,
                 None,
             )?;
             add(
                 &smart,
-                EXPANDED,
-                tr("Расширенная панель", "Expanded panel"),
+                STANDARD,
+                tr("Стандартная панель", "Standard panel"),
                 0,
-                enabled | checked(ctx.popup_mode == PopupMode::Expanded),
+                enabled | checked(ctx.ui.dashboard.mode == DashboardMode::Standard),
                 true,
                 None,
             )?;
             add(
                 &root,
                 0,
-                "Smart Monitor",
+                "Dashboard",
                 0xe9d9,
                 MFS_ENABLED,
                 false,
                 Some(smart),
+            )?;
+            for (index, scheme) in ColorScheme::ALL.into_iter().enumerate() {
+                add(
+                    &schemes,
+                    FIRST_SCHEME + index,
+                    scheme.label(),
+                    0,
+                    enabled | checked(ctx.ui.appearance.color_scheme == scheme),
+                    true,
+                    None,
+                )?;
+            }
+            add(
+                &root,
+                0,
+                tr("Цветовая схема", "Color scheme"),
+                0xe790,
+                MFS_ENABLED,
+                false,
+                Some(schemes),
+            )?;
+            for (id, mode, ru, en) in [
+                (MONITOR_PRIMARY, MonitorMode::Primary, "Основной", "Primary"),
+                (
+                    MONITOR_SELECTED,
+                    MonitorMode::Selected,
+                    "Выбранный",
+                    "Selected",
+                ),
+                (MONITOR_ALL, MonitorMode::All, "Все", "All"),
+            ] {
+                add(
+                    &monitors,
+                    id,
+                    tr(ru, en),
+                    0,
+                    enabled | checked(ctx.ui.monitors.mode == mode),
+                    true,
+                    None,
+                )?;
+            }
+            add(
+                &monitors,
+                MONITOR_SETTINGS,
+                tr("Настроить…", "Configure…"),
+                0xe713,
+                MFS_ENABLED | checked(ctx.ui.monitors.mode == MonitorMode::Custom),
+                false,
+                None,
+            )?;
+            add(
+                &root,
+                0,
+                tr("Мониторы", "Monitors"),
+                0xe7f4,
+                MFS_ENABLED,
+                false,
+                Some(monitors),
             )?;
             for (id, ru, en, selected) in [
                 (DND_OFF, "Выключено", "Off", ctx.dnd == DoNotDisturb::Off),
@@ -668,19 +897,17 @@ impl Drawing {
                     }
                 }
                 SetBkMode(dc, TRANSPARENT);
-                let foreground = if selected && self.high_contrast {
-                    COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT))
+                let foreground = if disabled {
+                    self.colors.disabled
+                } else if selected {
+                    self.on_highlight.unwrap_or(self.colors.text)
                 } else {
-                    colorref(if disabled {
-                        self.colors.disabled
-                    } else {
-                        self.colors.text
-                    })
+                    self.colors.text
                 };
-                SetTextColor(dc, foreground);
                 let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
                 SelectObject(dc, self.icons.0);
-                let glyph = if info.itemState.0 & ODS_CHECKED.0 == 0 {
+                let checked = info.itemState.0 & ODS_CHECKED.0 != 0;
+                let glyph = if !checked {
                     item.glyph
                 } else if item.radio {
                     0xe915
@@ -688,6 +915,13 @@ impl Drawing {
                     0xe73e
                 };
                 if glyph != 0 {
+                    let color = if checked && !disabled && !selected && self.on_highlight.is_none()
+                    {
+                        self.accent
+                    } else {
+                        foreground
+                    };
+                    SetTextColor(dc, colorref(color));
                     let x = bounds.left + m.icon_inset;
                     DrawTextW(
                         dc,
@@ -700,6 +934,7 @@ impl Drawing {
                         flags | DT_CENTER,
                     );
                 }
+                SetTextColor(dc, colorref(foreground));
                 SelectObject(dc, self.body.0);
                 DrawTextW(
                     dc,
@@ -808,6 +1043,15 @@ mod tests {
         assert!(widget_selection(&mut ui, FIRST_POSITION));
         assert_eq!(ui.position, None);
         assert!(!widget_selection(&mut ui, EXIT));
+        assert!(widget_selection(&mut ui, FIRST_STYLE + 1));
+        assert_eq!(ui.widget.style, WidgetStyle::DualRing);
+        assert!(!widget_selection(&mut ui, FIRST_STYLE + 1));
+        assert!(widget_selection(&mut ui, FIRST_SIZE));
+        assert_eq!(ui.widget.size, WidgetSize::Auto);
+        assert!(!widget_selection(&mut ui, FIRST_SIZE));
+        assert!(widget_selection(&mut ui, ADAPT_SIZE));
+        assert!(widget_selection(&mut ui, ALLOW_FALLBACK));
+        assert!(!ui.widget.adaptive_size && !ui.widget.allow_style_fallback);
     }
 
     #[test]
@@ -868,9 +1112,9 @@ mod tests {
                 tokens: &tokens,
                 palette: tokens.themes.dark,
                 ui: &UiConfig::default(),
-                popup_mode: PopupMode::Expanded,
                 dnd: DoNotDisturb::Off,
                 can_save: true,
+                can_change_widget: true,
                 saving: false,
             })
             .unwrap();
@@ -908,6 +1152,9 @@ mod tests {
             }
             let widget = GetSubMenu(menu.root.0, 3);
             assert_eq!(GetMenuItemCount(Some(widget)), 7);
+            assert_eq!(GetMenuItemCount(Some(GetSubMenu(widget, 2))), 5);
+            assert_eq!(GetMenuItemCount(Some(GetSubMenu(widget, 3))), 4);
+            assert_eq!(GetMenuItemCount(Some(GetSubMenu(widget, 4))), 5);
             let mut check = MENUITEMINFOW {
                 cbSize: size_of::<MENUITEMINFOW>() as u32,
                 fMask: MIIM_STATE,
@@ -917,13 +1164,24 @@ mod tests {
             assert_eq!(check.fState.0 & MFS_CHECKED.0, MFS_CHECKED.0);
             let smart = GetSubMenu(menu.root.0, 4);
             assert_eq!(GetMenuItemCount(Some(smart)), 2);
-            GetMenuItemInfoW(smart, EXPANDED as u32, false, &mut check).unwrap();
+            GetMenuItemInfoW(smart, STANDARD as u32, false, &mut check).unwrap();
             assert_eq!(check.fState.0 & MFS_CHECKED.0, MFS_CHECKED.0);
-            let dnd = GetSubMenu(menu.root.0, 5);
+            let schemes = GetSubMenu(menu.root.0, 5);
+            assert_eq!(
+                GetMenuItemCount(Some(schemes)),
+                ColorScheme::ALL.len() as i32
+            );
+            GetMenuItemInfoW(schemes, FIRST_SCHEME as u32, false, &mut check).unwrap();
+            assert_eq!(check.fState.0 & MFS_CHECKED.0, MFS_CHECKED.0);
+            let monitors = GetSubMenu(menu.root.0, 6);
+            assert_eq!(GetMenuItemCount(Some(monitors)), 4);
+            GetMenuItemInfoW(monitors, MONITOR_PRIMARY as u32, false, &mut check).unwrap();
+            assert_eq!(check.fState.0 & MFS_CHECKED.0, MFS_CHECKED.0);
+            let dnd = GetSubMenu(menu.root.0, 7);
             assert_eq!(GetMenuItemCount(Some(dnd)), 5);
             GetMenuItemInfoW(dnd, DND_OFF as u32, false, &mut check).unwrap();
             assert_eq!(check.fState.0 & MFS_CHECKED.0, MFS_CHECKED.0);
-            assert_eq!(GetMenuItemCount(Some(GetSubMenu(menu.root.0, 7))), 2);
+            assert_eq!(GetMenuItemCount(Some(GetSubMenu(menu.root.0, 9))), 2);
             TRACKED_MENU.set(menu.root.0);
             let hwnd = menu.owner.0;
             assert_ne!(SetTimer(Some(hwnd), 1, 140, Some(outside_click)), 0);

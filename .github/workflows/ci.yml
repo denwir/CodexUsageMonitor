@@ -40,6 +40,12 @@ jobs:
         run: cargo build --locked --release
       - name: Mock smoke test
         run: .\target\release\codex-usage-monitor.exe config.example.toml
+      - name: Verify portable packaging
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/package-release.ps1 -Tag "v$version" -Executable ./target/release/codex-usage-monitor.exe -OutputDirectory ./dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: CodexUsageMonitor-windows-x64

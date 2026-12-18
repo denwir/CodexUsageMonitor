@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -8,14 +8,15 @@ use windows::Win32::{
 
 use crate::ui::Rect;
 
-use super::{WIDGET_CONTEXT_MENU, as_rect, taskbar::TASKBAR_CLASS};
+use super::{WIDGET_CONTEXT_MENU, as_rect, taskbar::Taskbar};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Target {
     pub owner: HWND,
     pub window: HWND,
     pub area: Rect,
     pub bar: Rect,
+    pub taskbar: Taskbar,
 }
 
 impl Target {
@@ -26,14 +27,10 @@ impl Target {
         // SAFETY: These calls only read live HWND state on the UI thread. The overlay
         // publishes its last drawn bounds and clears the target before hiding.
         unsafe {
-            let Ok(taskbar) = FindWindowW(TASKBAR_CLASS, None) else {
-                return false;
-            };
+            let taskbar = self.taskbar.hwnd();
             let mut bounds = RECT::default();
             if !IsWindowVisible(self.window).as_bool()
-                || !IsWindowVisible(taskbar).as_bool()
-                || GetWindowRect(taskbar, &mut bounds).is_err()
-                || as_rect(bounds) != self.bar
+                || !self.taskbar.current(self.bar)
                 || GetWindowRect(self.window, &mut bounds).is_err()
                 || as_rect(bounds) != self.area
             {
@@ -46,8 +43,8 @@ impl Target {
 }
 
 thread_local! {
-    static TARGET: Cell<Option<Target>> = const { Cell::new(None) };
-    static RIGHT_DOWN: Cell<Option<Rect>> = const { Cell::new(None) };
+    static TARGETS: RefCell<Vec<Target>> = const { RefCell::new(Vec::new()) };
+    static RIGHT_DOWN: Cell<Option<Target>> = const { Cell::new(None) };
     static POPUP: Cell<Option<HWND>> = const { Cell::new(None) };
     static NATIVE_OWNER: Cell<Option<HWND>> = const { Cell::new(None) };
     static DISMISS_RIGHT_UP: Cell<bool> = const { Cell::new(false) };
@@ -76,14 +73,22 @@ impl MouseMenu {
         Some(Self { hook })
     }
 
-    pub fn set_target(target: Option<Target>) {
-        TARGET.set(target);
+    pub fn set_target(window: HWND, target: Option<Target>) {
+        TARGETS.with_borrow_mut(|targets| {
+            if let Some(index) = targets.iter().position(|old| old.window == window) {
+                if let Some(target) = target {
+                    targets[index] = target;
+                } else {
+                    targets.swap_remove(index);
+                }
+            } else if let Some(target) = target {
+                targets.push(target);
+            }
+        });
     }
 
     pub fn has_target_at(owner: HWND, point: POINT) -> bool {
-        TARGET
-            .get()
-            .is_some_and(|target| target.owner == owner && target.hit(point))
+        target_at(point).is_some_and(|target| target.owner == owner)
     }
 
     pub fn set_popup(popup: Option<HWND>) {
@@ -104,7 +109,7 @@ impl MouseMenu {
 
 impl Drop for MouseMenu {
     fn drop(&mut self) {
-        TARGET.set(None);
+        TARGETS.with_borrow_mut(Vec::clear);
         POPUP.set(None);
         RIGHT_DOWN.set(None);
         DISMISS_RIGHT_UP.set(false);
@@ -115,7 +120,11 @@ impl Drop for MouseMenu {
     }
 }
 
-fn right_click(down: &Cell<Option<Rect>>, pressed: bool, current: Option<Rect>) -> (bool, bool) {
+fn right_click<T: Copy + PartialEq>(
+    down: &Cell<Option<T>>,
+    pressed: bool,
+    current: Option<T>,
+) -> (bool, bool) {
     if pressed {
         down.set(current);
         (current.is_some(), false)
@@ -144,6 +153,10 @@ unsafe extern "system" fn mouse_event(code: i32, event: WPARAM, data: LPARAM) ->
     }
 }
 
+fn target_at(point: POINT) -> Option<Target> {
+    TARGETS.with_borrow(|targets| targets.iter().copied().find(|target| target.hit(point)))
+}
+
 pub(super) fn handle_button(message: u32, point: POINT) -> bool {
     let POINT { x, y } = point;
     if message == WM_RBUTTONUP && DISMISS_RIGHT_UP.replace(false) {
@@ -155,7 +168,7 @@ pub(super) fn handle_button(message: u32, point: POINT) -> bool {
     // SAFETY: Hit testing only reads window identities. Both posted messages target our own
     // UI thread and carry no pointers to Rust objects.
     unsafe {
-        let target = || TARGET.get().filter(|target| target.hit(point));
+        let target = || target_at(point);
         if let Some(owner) = NATIVE_OWNER.get() {
             if message != WM_RBUTTONUP
                 && !super::menu::native::is_menu_window(WindowFromPoint(point))
@@ -179,13 +192,8 @@ pub(super) fn handle_button(message: u32, point: POINT) -> bool {
             return false;
         }
         let target = target();
-        let (consume, open) = RIGHT_DOWN.with(|down| {
-            right_click(
-                down,
-                message == WM_RBUTTONDOWN,
-                target.map(|target| target.area),
-            )
-        });
+        let (consume, open) =
+            RIGHT_DOWN.with(|down| right_click(down, message == WM_RBUTTONDOWN, target));
         if open && let Some(target) = target {
             let _ = PostMessageW(
                 Some(target.owner),

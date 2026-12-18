@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::usage::UsageSnapshot;
 
@@ -32,6 +32,7 @@ pub struct UsageView<'a> {
     pub connection: Connection,
     pub freshness: Freshness,
     pub snapshot: Option<&'a UsageSnapshot>,
+    pub last_success: Option<SystemTime>,
 }
 
 #[derive(Clone, Default)]
@@ -89,6 +90,10 @@ impl UsageState {
             connection: self.connection,
             freshness,
             snapshot,
+            last_success: self
+                .reading
+                .as_ref()
+                .map(|(snapshot, _)| snapshot.observed_at_utc),
         }
     }
 }
@@ -145,6 +150,7 @@ mod tests {
         let expired = state.view(now + expiry, stale, expiry);
         assert_eq!(expired.freshness, Freshness::Expired);
         assert!(expired.snapshot.is_none());
+        assert_eq!(expired.last_success, Some(snapshot.observed_at_utc));
 
         state.refreshed(snapshot, now + expiry);
         let recovered = state.view(now + expiry, stale, expiry);

@@ -22,8 +22,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: cargo +stable install cargo-audit --locked
-      - run: cargo +stable audit
+      - run: cargo +1.100.1 install cargo-audit --version 0.23.0 --locked
+      - run: cargo +1.100.1 audit
   build:
     needs: validate
     name: Windows x64 Release
@@ -67,12 +67,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-package
+      - name: Verify archive checksum
+        run: sha256sum --check "CodexUsageMonitor-$GITHUB_REF_NAME-windows-x64.zip.sha256"
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" CodexUsageMonitor-*.zip CodexUsageMonitor-*.zip.sha256 --verify-tag --generate-notes --title "Codex Usage Monitor $GITHUB_REF_NAME" --draft
+          gh release create "$GITHUB_REF_NAME" CodexUsageMonitor-*.zip CodexUsageMonitor-*.zip.sha256 --verify-tag --notes-file docs/RELEASE_NOTES.md --title "Codex Usage Monitor $GITHUB_REF_NAME" --draft
