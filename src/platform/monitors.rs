@@ -4,7 +4,6 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use sha2::{Digest, Sha256};
 use windows::{
     Win32::{
         Devices::Display::*,
@@ -185,12 +184,7 @@ fn path_names(path: &DISPLAYCONFIG_PATH_INFO) -> Option<Path> {
                 )
             })
             .filter(|(device, _)| !device.is_empty())
-            .map(|(device, label)| {
-                (
-                    format!("{:x}", Sha256::digest(device.to_lowercase().as_bytes())),
-                    label,
-                )
-            });
+            .map(|(device, label)| (crate::identity::monitor_id(&device), label));
         Some(Path { source, target })
     }
 }

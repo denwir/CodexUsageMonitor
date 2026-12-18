@@ -26,20 +26,12 @@ impl Account {
 
     #[cfg(windows)]
     pub(super) fn history_scope(&self, limits: &Value, key: &[u8; 32]) -> Option<String> {
-        use hmac::{Hmac, Mac};
-        use sha2::Sha256;
-
         let email = self.email.as_deref()?;
         let workspace = self.workspace.as_deref()?;
         if limits.get("accountId")?.as_str()? != workspace {
             return None;
         }
-        let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
-        mac.update(b"CodexUsageMonitor history scope v1");
-        mac.update(&(workspace.len() as u64).to_le_bytes());
-        mac.update(workspace.as_bytes());
-        mac.update(email.as_bytes());
-        Some(format!("{:x}", mac.finalize().into_bytes()))
+        crate::identity::history_scope(key, workspace, email)
     }
 
     pub(super) fn display_plan(&self) -> Option<&'static str> {
