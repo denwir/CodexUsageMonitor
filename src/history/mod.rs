@@ -539,10 +539,17 @@ mod tests {
                 })
                 .unwrap()
         };
-        let history = History::start(Some(path.clone()), config, false, || {}).unwrap();
+        let (notify, updates) = mpsc::channel();
+        let history = History::start(Some(path.clone()), config, false, move || {
+            let _ = notify.send(());
+        })
+        .unwrap();
         assert!(history.capture.generation().is_none());
         assert_eq!(count(), 1);
         history.clear();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(history.status() == Status::Cleared);
+        assert!(history.capture.generation().is_none());
         drop(history);
         assert_eq!(count(), 0);
     }

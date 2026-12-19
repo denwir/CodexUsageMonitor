@@ -100,6 +100,7 @@ const SHOW_BUDGET: usize = 2143;
 const STALE: usize = 2144;
 const EXPIRY: usize = 2145;
 const TIMEOUT: usize = 2146;
+const HISTORY_DEPENDENCY: usize = 2147;
 const NAV: usize = 2200;
 
 const FORM_WIDTH: i32 = 340;
@@ -252,6 +253,43 @@ fn fit_window(work: RECT, dpi: u32, saved: Option<POINT>, size: [i32; 2]) -> Res
     ))
 }
 
+fn history_dependency_text(locale: &Locale, enabled: bool) -> &'static str {
+    if enabled {
+        local(
+            locale,
+            "Прогноз, Usage Pace и мини-графики используют историю лимитов.",
+            "Forecast, Usage Pace and mini charts use usage history.",
+        )
+    } else {
+        local(
+            locale,
+            "Без истории прогноз, Usage Pace и мини-графики не работают. Выбор сохраняется.",
+            "Without history, forecast, Usage Pace and mini charts are inactive. Your choices are kept.",
+        )
+    }
+}
+
+pub(super) fn history_storage_status(
+    locale: &Locale,
+    status: Option<crate::history::Status>,
+    collecting: bool,
+) -> &'static str {
+    use crate::history::Status;
+    match status {
+        Some(Status::Cleared) => local(locale, "История очищена", "History cleared"),
+        None | Some(Status::Unavailable) => local(
+            locale,
+            "Хранилище истории недоступно",
+            "History storage unavailable",
+        ),
+        Some(Status::Saving) => local(locale, "Открываем хранилище", "Opening history storage"),
+        Some(Status::Ready) if collecting => {
+            local(locale, "Сейчас: сбор статистики", "Now: collecting history")
+        }
+        _ => "",
+    }
+}
+
 impl Dialog {
     pub fn set_history_message(&self, message: &str) {
         // SAFETY: The UI owns the form and the buffer stays live for SetWindowTextW.
@@ -324,6 +362,9 @@ impl Dialog {
                 field.value.write(hwnd);
             }
         }
+        if section == Section::General {
+            self.appearance.sync_history_draft();
+        }
         self.appearance.relayout(self.hwnd());
     }
 
@@ -332,6 +373,26 @@ impl Dialog {
     }
 
     pub fn open(
+        owner: HWND,
+        config: &Config,
+        path: Option<&Path>,
+        saved: WindowState,
+        tokens: &Tokens,
+        palette: Palette,
+        system_dark: bool,
+    ) -> Result<Self> {
+        let dialog = Self::create(owner, config, path, saved, tokens, palette, system_dark)?;
+        dialog.show();
+        // SAFETY: The navigation control belongs to the shown dialog on this UI thread.
+        unsafe {
+            if let Ok(nav) = GetDlgItem(Some(dialog.hwnd()), (NAV + saved.section.index()) as i32) {
+                let _ = SetFocus(Some(nav));
+            }
+        }
+        Ok(dialog)
+    }
+
+    fn create(
         owner: HWND,
         config: &Config,
         path: Option<&Path>,
@@ -548,6 +609,17 @@ impl Dialog {
                         }
                     }
                     y += height;
+                    if field.id == HISTORY {
+                        control(
+                            w!("STATIC"),
+                            &[0],
+                            HISTORY_DEPENDENCY,
+                            WINDOW_STYLE(SS_NOPREFIX.0),
+                            [x, y, FIELD_WIDTH, 42],
+                            Kind::Hint,
+                        )?;
+                        y += 46;
+                    }
                 }
                 match section {
                     Section::General => {
@@ -777,6 +849,7 @@ impl Dialog {
                 [viewport, form],
                 appearance::Pages {
                     selected: saved.section,
+                    locale: config.ui.locale,
                     heights: heights.get(),
                     monitors: monitor_editor::Editor::new(
                         form,
@@ -789,10 +862,6 @@ impl Dialog {
             let dialog = Self { window, appearance };
             dialog.appearance.attach(hwnd)?;
             dialog.update_monitors(Vec::new());
-            dialog.show();
-            if let Ok(nav) = GetDlgItem(Some(hwnd), (NAV + saved.section.index()) as i32) {
-                let _ = SetFocus(Some(nav));
-            }
             Ok(dialog)
         }
     }
@@ -942,6 +1011,151 @@ unsafe extern "system" fn dialog_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_draft_disables_analytics_without_changing_preferences_or_blocking_clear() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        let mut config = Config::default();
+        config.analytics.pace_enabled = false;
+        let tokens = Tokens::load().unwrap();
+        // SAFETY: All controls and messages are confined to a hidden test window on this
+        // thread. No application window, config file, or history database is involved.
+        unsafe {
+            let owner = Window(
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+            let dialog = Dialog::create(
+                owner.0,
+                &config,
+                None,
+                WindowState::default(),
+                &tokens,
+                tokens.themes.dark,
+                true,
+            )
+            .unwrap();
+            let form = dialog.appearance.form;
+            let item = |id| GetDlgItem(Some(form), id as i32).unwrap();
+            let history = item(HISTORY);
+            let clear = item(CLEAR_SAMPLES);
+            let hint = item(HISTORY_DEPENDENCY);
+            let text = || {
+                let mut value = vec![0; GetWindowTextLengthW(hint) as usize + 1];
+                let copied = GetWindowTextW(hint, &mut value) as usize;
+                String::from_utf16_lossy(&value[..copied])
+            };
+            let draft_history = |enabled| {
+                SendMessageW(
+                    history,
+                    BM_SETCHECK,
+                    Some(WPARAM(usize::from(enabled))),
+                    None,
+                );
+                SendMessageW(
+                    form,
+                    WM_COMMAND,
+                    Some(WPARAM(HISTORY)),
+                    Some(LPARAM(history.0 as isize)),
+                );
+            };
+            let checkboxes = [FORECAST, PACE, CHARTS];
+            assert_eq!(text(), history_dependency_text(&config.ui.locale, true));
+            assert!(
+                checkboxes
+                    .iter()
+                    .all(|&id| IsWindowEnabled(item(id)).as_bool())
+            );
+            draft_history(false);
+            assert!(
+                checkboxes
+                    .iter()
+                    .all(|&id| !IsWindowEnabled(item(id)).as_bool())
+            );
+            assert_eq!(text(), history_dependency_text(&config.ui.locale, false));
+            assert!(IsWindowEnabled(clear).as_bool());
+            assert_ne!(GetWindowLongPtrW(clear, GWL_STYLE) as u32 & WS_TABSTOP.0, 0);
+            let draft = dialog.read(&config).unwrap();
+            assert!(config.history.enabled);
+            assert!(!draft.history.enabled);
+            assert_eq!(draft.analytics, config.analytics);
+            assert_eq!(SendMessageW(item(FORECAST), BM_GETCHECK, None, None).0, 1);
+            assert_eq!(SendMessageW(item(PACE), BM_GETCHECK, None, None).0, 0);
+
+            SendMessageW(
+                form,
+                WM_COMMAND,
+                Some(WPARAM(CLEAR_SAMPLES)),
+                Some(LPARAM(clear.0 as isize)),
+            );
+            let mut message = MSG::default();
+            assert!(
+                PeekMessageW(
+                    &mut message,
+                    Some(owner.0),
+                    CLEAR_HISTORY,
+                    CLEAR_HISTORY,
+                    PM_REMOVE
+                )
+                .as_bool()
+            );
+
+            draft_history(true);
+            assert!(
+                checkboxes
+                    .iter()
+                    .all(|&id| IsWindowEnabled(item(id)).as_bool())
+            );
+            assert_eq!(dialog.read(&config).unwrap().analytics, config.analytics);
+            draft_history(false);
+            dialog.reset_section(Section::General.index(), &config.ui.locale);
+            assert!(
+                checkboxes
+                    .iter()
+                    .all(|&id| IsWindowEnabled(item(id)).as_bool())
+            );
+            assert_eq!(text(), history_dependency_text(&config.ui.locale, true));
+            assert_eq!(
+                dialog.read(&config).unwrap().analytics,
+                Config::default().analytics
+            );
+        }
+    }
+
+    #[test]
+    fn history_dependency_and_storage_messages_are_distinct_in_both_languages() {
+        use crate::history::Status;
+        for locale in [Locale::Russian, Locale::English] {
+            let enabled = history_dependency_text(&locale, true);
+            let disabled = history_dependency_text(&locale, false);
+            assert_ne!(enabled, disabled);
+            assert!(enabled.contains("Usage Pace") && disabled.contains("Usage Pace"));
+            let unavailable = history_storage_status(&locale, Some(Status::Unavailable), false);
+            let collecting = history_storage_status(&locale, Some(Status::Ready), true);
+            let cleared = history_storage_status(&locale, Some(Status::Cleared), false);
+            assert_ne!(unavailable, collecting);
+            assert_ne!(cleared, unavailable);
+            assert_eq!(
+                history_storage_status(&locale, Some(Status::Disabled), false),
+                ""
+            );
+            assert!(!cleared.is_empty());
+        }
+    }
 
     #[test]
     fn high_dpi_settings_fit_the_available_work_area() {
