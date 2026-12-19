@@ -32,6 +32,11 @@ use crate::{
 
 use super::value_text;
 
+const WINDOW_KINDS: [WindowKind; 2] = [WindowKind::FiveHours, WindowKind::SevenDays];
+const INSIGHT_TITLE_WIDTH: f32 = 110.0;
+const INSIGHT_HEADER_TOP: f32 = 3.0;
+const INSIGHT_HEADER_BOTTOM: f32 = 22.0;
+
 pub(super) fn local<'a>(locale: &Locale, ru: &'a str, en: &'a str) -> &'a str {
     match locale {
         Locale::Russian => ru,
@@ -156,7 +161,85 @@ pub(super) struct Frame<'a> {
     pub now: SystemTime,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MissingPace {
+    Data,
+    Timing,
+}
+
 impl Frame<'_> {
+    fn insight(&self) -> Insight {
+        insight(
+            &self.view,
+            [0, 1].map(|index| self.analytics.map(|sample| &sample.windows[index])),
+            self.options,
+            self.analytics_config,
+            self.now,
+        )
+    }
+
+    fn window_pace(&self, index: usize) -> std::result::Result<Pace, MissingPace> {
+        let window = self
+            .view
+            .snapshot
+            .and_then(|sample| sample.window(WINDOW_KINDS[index]))
+            .ok_or(MissingPace::Data)?;
+        let reset = window.reset_status(self.now);
+        if self.view.freshness != Freshness::Fresh
+            || !matches!(
+                self.view.connection,
+                Connection::Online | Connection::Refreshing
+            )
+            || reset == ResetStatus::AwaitingRefresh
+        {
+            return Err(MissingPace::Data);
+        }
+        let snapshot = self.analytics.ok_or(MissingPace::Data)?;
+        let data = &snapshot.windows[index];
+        if matches!(reset, ResetStatus::Remaining(_)) && data.pace != Pace::Unavailable {
+            return Ok(data.pace);
+        }
+        // Analyzed data includes the current observation. Don't infer unknown
+        // timing just from an unavailable/default Pace value.
+        if reset == ResetStatus::Unknown
+            || data.trend.last().is_some_and(|point| {
+                point.at == snapshot.utc && point.remaining == window.remaining
+            })
+        {
+            Err(MissingPace::Timing)
+        } else {
+            Err(MissingPace::Data)
+        }
+    }
+
+    fn pace_note(&self) -> Option<String> {
+        if !self.pace() {
+            return None;
+        }
+        let [short, long] = [0, 1].map(|index| self.window_pace(index).err());
+        let (label, timing) = match (short, long) {
+            (None, None) => return None,
+            (Some(reason), None) => ("5H", reason == MissingPace::Timing),
+            (None, Some(reason)) => ("7D", reason == MissingPace::Timing),
+            (Some(short), Some(long)) => (
+                "5H/7D",
+                short == MissingPace::Timing && long == MissingPace::Timing,
+            ),
+        };
+        let reason = if timing {
+            local(
+                self.locale,
+                "границы не подтверждены",
+                "window timing unconfirmed",
+            )
+        } else {
+            local(self.locale, "не хватает данных", "not enough data")
+        };
+        Some(format!(
+            "{} {label}: {reason}",
+            local(self.locale, "Темп", "Pace")
+        ))
+    }
     fn forecasts(&self) -> bool {
         self.options.show_forecast && self.analytics_config.forecast_enabled
     }
@@ -400,8 +483,11 @@ impl Renderer {
         } else {
             (64.0, 388.0, 144.0)
         };
-        let windows = [WindowKind::FiveHours, WindowKind::SevenDays]
-            .map(|kind| frame.view.snapshot.and_then(|sample| sample.window(kind)));
+        let windows =
+            WINDOW_KINDS.map(|kind| frame.view.snapshot.and_then(|sample| sample.window(kind)));
+        let summary = (!compact)
+            .then(|| frame.insight())
+            .filter(|result| *result != Insight::Disabled);
         let labels = if compact {
             [
                 local(locale, "5-часовой лимит", "5-hour limit"),
@@ -528,18 +614,36 @@ impl Renderer {
                         dashboard,
                         &frame,
                         index,
+                        summary.as_ref(),
                         rect(x + inset, reset + 54.0, right - inset, card_bottom - 4.0),
                     );
                 }
             }
             if !compact {
                 let top = card_bottom + 12.0;
-                self.draw_insight(
-                    surface,
-                    dashboard,
-                    &frame,
-                    rect(padding, top, width - padding, top + 44.0),
-                );
+                let bounds = rect(padding, top, width - padding, top + 44.0);
+                if let Some(summary) = &summary {
+                    self.draw_insight(surface, dashboard, &frame, summary, bounds);
+                }
+                if let Some(note) = frame.pace_note() {
+                    let inset = dashboard.card_padding;
+                    let title = if summary.is_some() {
+                        INSIGHT_TITLE_WIDTH
+                    } else {
+                        0.0
+                    };
+                    surface.text(
+                        &note,
+                        &self.footer,
+                        rect(
+                            bounds.left + inset + title,
+                            top + INSIGHT_HEADER_TOP,
+                            bounds.right - inset,
+                            top + INSIGHT_HEADER_BOTTOM,
+                        ),
+                        palette.secondary,
+                    );
+                }
                 if frame.options.show_weekly_budget {
                     self.draw_budget(
                         surface,
@@ -678,15 +782,12 @@ impl Renderer {
         dashboard: &Dashboard,
         frame: &Frame<'_>,
         index: usize,
+        summary: Option<&Insight>,
         bounds: D2D_RECT_F,
     ) {
         let locale = frame.locale;
         let palette = frame.palette;
-        let kind = if index == 0 {
-            WindowKind::FiveHours
-        } else {
-            WindowKind::SevenDays
-        };
+        let kind = WINDOW_KINDS[index];
         let data = frame.analytics.map(|data| &data.windows[index]);
         let pending_reset = frame
             .view
@@ -737,13 +838,7 @@ impl Renderer {
                     ),
                     Forecast::Critical { hours } => {
                         let minutes = (hours * 60.0).ceil() as u64;
-                        let h = local(locale, "ч", "h");
-                        let m = local(locale, "мин", "m");
-                        let detail = if minutes < 60 {
-                            format!("≈{minutes} {m}")
-                        } else {
-                            format!("≈{} {h} {} {m}", minutes / 60, minutes % 60)
-                        };
+                        let detail = format!("≈{}", duration_label(minutes, locale));
                         (
                             local(locale, "Может закончиться через", "May run out in"),
                             detail,
@@ -767,8 +862,10 @@ impl Renderer {
                 (Forecast::Safe, _) => palette.healthy,
                 _ => palette.secondary,
             };
-            text(label, 0.0, 15.0, ink);
-            text(&detail, 15.0, 29.0, ink);
+            if !critical_in_summary(summary, kind, window.forecast) {
+                text(label, 0.0, 15.0, ink);
+                text(&detail, 15.0, 29.0, ink);
+            }
         }
         if let Some(rate) = data
             .filter(|_| !pending_reset)
@@ -785,24 +882,24 @@ impl Renderer {
             );
         }
         if frame.pace() {
-            let (pace, ink) = match data.filter(|_| !pending_reset).map(|window| window.pace) {
-                Some(Pace::Measured { ratio, band, .. }) => {
+            match frame.window_pace(index) {
+                Ok(Pace::Measured { ratio, band, .. }) => {
                     let label = local(locale, "Темп", "Pace");
-                    (
-                        format!("{label} {}×", decimal(ratio, locale)),
+                    text(
+                        &format!("{label} {}×", decimal(ratio, locale)),
+                        44.0,
+                        60.0,
                         pace_color(band, palette),
-                    )
+                    );
                 }
-                Some(Pace::Collecting) => (
-                    local(locale, "Окно только началось", "Window just started").into(),
+                Ok(Pace::Collecting) => text(
+                    local(locale, "Окно только началось", "Window just started"),
+                    44.0,
+                    60.0,
                     palette.secondary,
                 ),
-                _ => (
-                    local(locale, "Темп недоступен", "Pace unavailable").into(),
-                    palette.secondary,
-                ),
-            };
-            text(&pace, 44.0, 60.0, ink);
+                _ => {}
+            }
         }
         if frame.trends() {
             let period = if index == 0 {
@@ -858,19 +955,12 @@ impl Renderer {
         surface: &Surface,
         dashboard: &Dashboard,
         frame: &Frame<'_>,
+        result: &Insight,
         bounds: D2D_RECT_F,
     ) {
         let locale = frame.locale;
         let palette = frame.palette;
-        let data = [0, 1].map(|index| frame.analytics.map(|sample| &sample.windows[index]));
-        let result = insight(
-            &frame.view,
-            data,
-            frame.options,
-            frame.analytics_config,
-            frame.now,
-        );
-        let (message, ink) = match result {
+        let (message, ink) = match *result {
             Insight::Exhausted => (
                 local(locale, "Лимит исчерпан", "Limit exhausted").to_owned(),
                 palette.exhausted,
@@ -955,7 +1045,12 @@ impl Renderer {
             surface.text(
                 "Smart Insights",
                 &self.section,
-                rect(left, top + 5.0, right, top + 22.0),
+                rect(
+                    left,
+                    top + INSIGHT_HEADER_TOP,
+                    left + INSIGHT_TITLE_WIDTH,
+                    top + INSIGHT_HEADER_BOTTOM,
+                ),
                 palette.text,
             );
             surface.text(
@@ -1002,13 +1097,6 @@ impl Renderer {
             || "—".into(),
             |value| format!("{}%", decimal(value, locale)),
         );
-        let (pace, ink) = match budget.pace {
-            Some((ratio, band)) => (
-                format!("{}×", decimal(ratio, locale)),
-                pace_color(band, palette),
-            ),
-            _ => ("—".into(), palette.secondary),
-        };
         let left = bounds.left + dashboard.card_padding;
         let right = bounds.right - dashboard.card_padding;
         let mid = (left + right) / 2.0;
@@ -1046,12 +1134,14 @@ impl Renderer {
                 rect(left, top + 38.0, mid - 4.0, top + 55.0),
                 palette.secondary,
             );
-            if frame.pace() {
+            if frame.pace()
+                && let Some((ratio, band)) = budget.pace
+            {
                 surface.text(
-                    &line("Usage Pace", &pace),
+                    &line("Usage Pace", &format!("{}×", decimal(ratio, locale))),
                     &self.footer,
                     rect(mid, top + 38.0, right, top + 55.0),
-                    ink,
+                    pace_color(band, palette),
                 );
             }
         }
@@ -1120,6 +1210,10 @@ fn decimal(value: f64, locale: &Locale) -> String {
         Locale::Russian => text.replace('.', ","),
         Locale::English => text,
     }
+}
+
+fn critical_in_summary(summary: Option<&Insight>, kind: WindowKind, forecast: Forecast) -> bool {
+    matches!((summary, forecast), (Some(Insight::Critical { kind: covered, .. }), Forecast::Critical { .. }) if *covered == kind)
 }
 
 fn duration_label(minutes: u64, locale: &Locale) -> String {
@@ -1334,7 +1428,7 @@ mod tests {
             utc,
             windows: [
                 (Forecast::Critical { hours: 0.75 }, 12.0, 16.0, 3600),
-                (Forecast::Safe, 56.0, 0.45, 86_400),
+                (Forecast::Critical { hours: 2.0 }, 56.0, 28.0, 86_400),
             ]
             .map(|(forecast, current, rate, horizon)| WindowAnalytics {
                 forecast,
@@ -1400,6 +1494,12 @@ mod tests {
                 assert_eq!(sample(35, 110), crate::platform::colorref(palette.card));
                 if mode != DashboardMode::Compact {
                     assert_eq!(sample(28, 420), crate::platform::colorref(palette.card));
+                    let card = crate::platform::colorref(palette.card);
+                    // The 5H forecast appears only in the summary, the 7D forecast still
+                    // appears in its card, and the Pace note occupies the heading row.
+                    assert!((252..281).all(|y| (40..174).all(|x| sample(x, y) == card)));
+                    assert!((252..281).any(|y| (225..355).any(|x| sample(x, y) != card)));
+                    assert!((405..422).any(|y| (138..365).any(|x| sample(x, y) != card)));
                     let accent = crate::platform::colorref(palette.accent).0.to_le_bytes();
                     assert!((320..363).any(|line| (30..178).any(|x| {
                         let ink = sample(x, line).0.to_le_bytes();
@@ -1414,6 +1514,155 @@ mod tests {
                     })));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_a_critical_forecast_with_a_matching_visible_summary_is_deduplicated() {
+        let kind = WindowKind::FiveHours;
+        let forecast = Forecast::Critical { hours: 0.5 };
+        let summary = Insight::Critical { kind, minutes: 30 };
+        assert!(critical_in_summary(Some(&summary), kind, forecast));
+        assert!(!critical_in_summary(None, kind, forecast));
+        assert!(!critical_in_summary(Some(&Insight::Stale), kind, forecast));
+        assert!(!critical_in_summary(
+            Some(&summary),
+            WindowKind::SevenDays,
+            forecast
+        ));
+        assert!(!critical_in_summary(Some(&summary), kind, Forecast::AtRisk));
+    }
+
+    #[test]
+    fn pace_note_fits_and_only_names_windows_without_measured_or_collecting_pace() {
+        let tokens = Tokens::load().unwrap();
+        let utc = 1_800_000_000;
+        let now = UNIX_EPOCH + Duration::from_secs(utc as u64);
+        let remaining = RemainingPercent::new(50.0).unwrap();
+        let limit = LimitWindow {
+            remaining,
+            reset_at_utc: Some(now + Duration::from_secs(1800)),
+        };
+        let sample = UsageSnapshot {
+            short: Some(limit),
+            long: Some(limit),
+            observed_at_utc: now,
+            source: "mock",
+            account_scope: None,
+        };
+        let points = vec![TrendPoint {
+            at: utc,
+            remaining,
+            connected: true,
+            reset: false,
+        }];
+        let unavailable = || WindowAnalytics {
+            trend: points.clone(),
+            ..Default::default()
+        };
+        let analytics = |windows| AnalyticsSnapshot {
+            utc,
+            observed_at: Instant::now(),
+            windows,
+        };
+        let both_missing_timing = analytics([unavailable(), unavailable()]);
+        let measured = Pace::Measured {
+            ratio: 1.0,
+            band: PaceBand::Balanced,
+            elapsed_percent: 50.0,
+            used_percent: 50.0,
+        };
+        let short_measured = analytics([
+            WindowAnalytics {
+                pace: measured,
+                ..Default::default()
+            },
+            unavailable(),
+        ]);
+        let both_known = analytics([
+            WindowAnalytics {
+                pace: measured,
+                ..Default::default()
+            },
+            WindowAnalytics {
+                pace: Pace::Collecting,
+                ..Default::default()
+            },
+        ]);
+        let data_not_ready = analytics([WindowAnalytics::default(), WindowAnalytics::default()]);
+        for locale in [Locale::Russian, Locale::English] {
+            let renderer = Renderer::new(&tokens, &locale).unwrap();
+            let mut frame = Frame {
+                palette: tokens.themes.dark,
+                thresholds: Thresholds::new(40, 15).unwrap(),
+                locale: &locale,
+                view: UsageView {
+                    connection: Connection::Online,
+                    freshness: Freshness::Fresh,
+                    snapshot: Some(&sample),
+                    last_success: Some(now),
+                },
+                plan: None,
+                status: "",
+                history: None,
+                mode: DashboardMode::Standard,
+                options: DashboardConfig::default(),
+                analytics: None,
+                analytics_config: AnalyticsConfig::default(),
+                now,
+            };
+            let width = tokens.dashboard.size(frame.mode).0 as f32
+                - 2.0 * (tokens.dashboard.padding as f32 + tokens.dashboard.card_padding);
+            let fits = |text: &str, format: &IDWriteTextFormat, width: f32| {
+                let text: Vec<_> = text.encode_utf16().collect();
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                // SAFETY: DirectWrite receives a live buffer and the output reference stays valid.
+                unsafe {
+                    renderer
+                        .write
+                        .CreateTextLayout(&text, format, 1024.0, 100.0)
+                        .unwrap()
+                        .GetMetrics(&mut metrics)
+                        .unwrap();
+                }
+                assert!(
+                    metrics.widthIncludingTrailingWhitespace <= width,
+                    "{metrics:?}"
+                );
+                assert!(
+                    metrics.height <= INSIGHT_HEADER_BOTTOM - INSIGHT_HEADER_TOP,
+                    "{metrics:?}"
+                );
+            };
+            fits("Smart Insights", &renderer.section, INSIGHT_TITLE_WIDTH);
+            let note = frame.pace_note().unwrap();
+            assert!(note.contains("5H/7D"));
+            assert!(note.ends_with(local(&locale, "не хватает данных", "not enough data")));
+            fits(&note, &renderer.footer, width - INSIGHT_TITLE_WIDTH);
+            frame.analytics = Some(&data_not_ready);
+            assert_eq!(frame.pace_note().as_deref(), Some(note.as_str()));
+
+            frame.analytics = Some(&both_missing_timing);
+            let timing = frame.pace_note().unwrap();
+            assert!(timing.contains("5H/7D"));
+            assert!(timing.ends_with(local(
+                &locale,
+                "границы не подтверждены",
+                "window timing unconfirmed"
+            )));
+            fits(&timing, &renderer.footer, width - INSIGHT_TITLE_WIDTH);
+            frame.analytics = Some(&short_measured);
+            assert_eq!(frame.window_pace(0), Ok(measured));
+            assert!(frame.pace_note().unwrap().contains(" 7D:"));
+
+            frame.analytics = Some(&both_known);
+            assert_eq!(frame.window_pace(1), Ok(Pace::Collecting));
+            assert_eq!(frame.pace_note(), None);
+            frame.view.freshness = Freshness::Stale;
+            assert_eq!(frame.window_pace(0), Err(MissingPace::Data));
+            assert_eq!(frame.pace_note().as_deref(), Some(note.as_str()));
+            frame.options.show_pace = false;
+            assert_eq!(frame.pace_note(), None);
         }
     }
 
