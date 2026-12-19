@@ -56,7 +56,7 @@ use crate::{
         usage::{LimitBand, RemainingPercent, ResetStatus, Thresholds, WindowKind},
     },
     history::{self, History},
-    provider::app_server::{ProviderError, ProviderUpdate},
+    provider::app_server::{ProviderError, ProviderUpdate, Refresh},
     ui::{Palette, Rect, ResolvedTheme, Rgb, Tokens, icon_pixels, place_popup, px},
 };
 
@@ -800,7 +800,7 @@ impl App {
             }
         }
         if refresh {
-            self.live.request_refresh();
+            self.live.request_refresh(Refresh::Scheduled);
         }
     }
 
@@ -1093,7 +1093,7 @@ impl App {
                     source.and_then(|(point, _)| self.monitors.as_ref()?.anchor_at(point));
                 let _ = self.show_popup(true);
             }
-            REFRESH => self.live.request_refresh(),
+            REFRESH => self.live.request_refresh(Refresh::Manual),
             menu::REPOSITORY => {
                 let _ = thread::Builder::new()
                     .name("open-repository".into())
@@ -1889,8 +1889,28 @@ fn status_text(
     freshness: Freshness,
     error: Option<ProviderError>,
 ) -> &'static str {
-    if error == Some(ProviderError::ExecutableNotFound) {
-        return local(locale, "Укажите путь к Codex CLI", "Set the Codex CLI path");
+    match error {
+        Some(ProviderError::ExecutableNotFound) => {
+            return local(locale, "Укажите путь к Codex CLI", "Set the Codex CLI path");
+        }
+        Some(ProviderError::CannotStart) => {
+            return local(
+                locale,
+                "Не удалось запустить CLI",
+                "Could not start Codex CLI",
+            );
+        }
+        Some(ProviderError::UnsupportedAccount) => {
+            return local(locale, "Нужен аккаунт ChatGPT", "ChatGPT account required");
+        }
+        Some(ProviderError::Unsupported) => {
+            return local(
+                locale,
+                "CLI несовместим · обновите",
+                "Incompatible CLI · update it",
+            );
+        }
+        _ => {}
     }
     if freshness == Freshness::Stale {
         return match connection {
@@ -1916,9 +1936,48 @@ fn status_text(
         Connection::Online => local(locale, "Подключено", "Connected"),
         Connection::Offline => local(locale, "Нет связи", "Offline"),
         Connection::Unauthorized => local(locale, "Войдите в Codex CLI", "Sign in to Codex CLI"),
-        Connection::Unsupported => {
-            local(locale, "Нужен аккаунт ChatGPT", "ChatGPT account required")
-        }
+        Connection::Unsupported => local(locale, "Не поддерживается", "Unsupported"),
+    }
+}
+
+#[test]
+fn provider_status_distinguishes_missing_cli_account_and_method() {
+    for (connection, error, expected) in [
+        (
+            Connection::Unsupported,
+            ProviderError::ExecutableNotFound,
+            "Set the Codex CLI path",
+        ),
+        (
+            Connection::Offline,
+            ProviderError::CannotStart,
+            "Could not start Codex CLI",
+        ),
+        (
+            Connection::Unauthorized,
+            ProviderError::Unauthorized,
+            "Sign in to Codex CLI",
+        ),
+        (
+            Connection::Unsupported,
+            ProviderError::UnsupportedAccount,
+            "ChatGPT account required",
+        ),
+        (
+            Connection::Unsupported,
+            ProviderError::Unsupported,
+            "Incompatible CLI · update it",
+        ),
+    ] {
+        assert_eq!(
+            status_text(
+                &Locale::English,
+                connection,
+                Freshness::Missing,
+                Some(error)
+            ),
+            expected
+        );
     }
 }
 

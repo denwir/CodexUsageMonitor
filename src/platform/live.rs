@@ -10,14 +10,14 @@ use crate::{
     config::ProviderConfig,
     domain::{clock::SystemClock, state::Failure},
     history::Capture,
-    provider::app_server::{ProviderError, ProviderUpdate, Worker},
+    provider::app_server::{ProviderError, ProviderUpdate, Refresh, Worker},
 };
 
 use super::USAGE_CHANGED;
 
 pub(super) struct Live {
     config: Option<watch::Sender<(u64, ProviderConfig)>>,
-    refresh: mpsc::Sender<()>,
+    refresh: mpsc::Sender<Refresh>,
     updates: watch::Receiver<(u64, ProviderUpdate)>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -73,11 +73,7 @@ impl Live {
                             tokio::select! {
                                 biased;
                                 config = settings.changed() => break config,
-                                request = requests.recv() => {
-                                    if request.is_some() {
-                                        worker.request_refresh();
-                                    }
-                                }
+                                Some(request) = requests.recv() => worker.request_refresh(request),
                                 update = worker.updates.changed() => {
                                     if update.is_err() {
                                         publish(revision, offline(ProviderError::Transport));
@@ -108,8 +104,8 @@ impl Live {
         }
     }
 
-    pub fn request_refresh(&self) {
-        let _ = self.refresh.try_send(());
+    pub fn request_refresh(&self, request: Refresh) {
+        let _ = self.refresh.try_send(request);
     }
 
     pub fn take_update(&mut self, revision: u64) -> Option<ProviderUpdate> {

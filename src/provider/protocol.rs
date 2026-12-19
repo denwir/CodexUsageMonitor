@@ -72,7 +72,7 @@ pub(super) fn account(result: &Value) -> Result<Account, ProviderError> {
                 .filter(|workspace| !workspace.is_empty())
                 .map(str::to_owned),
         }),
-        Some(_) => Err(ProviderError::Unsupported),
+        Some(_) => Err(ProviderError::UnsupportedAccount),
         None => Err(ProviderError::InvalidMessage),
     }
 }
@@ -312,7 +312,7 @@ mod tests {
             (json!({"account": null}), ProviderError::Unauthorized),
             (
                 json!({"account": {"type": "apiKey"}}),
-                ProviderError::Unsupported,
+                ProviderError::UnsupportedAccount,
             ),
             (json!({"account": {}}), ProviderError::InvalidMessage),
         ] {
@@ -375,13 +375,19 @@ mod tests {
         );
         assert_eq!(wire.receive().await, Err(ProviderError::EndOfStream));
 
-        let error =
-            b"{\"id\":1,\"error\":{\"code\":-32603,\"message\":\"redacted fixture text\"}}\n";
-        let mut wire = Wire::new(BufReader::new(&error[..]), sink());
-        assert_eq!(
-            wire.request("example", None).await,
-            Err(ProviderError::Server(-32603))
-        );
+        for (code, expected) in [
+            (-32603, ProviderError::Server(-32603)),
+            (-32601, ProviderError::Unsupported),
+        ] {
+            let error = format!(
+                "{}\n",
+                json!({"id": 1, "error": {
+                    "code": code, "message": "redacted fixture text"
+                }})
+            );
+            let mut wire = Wire::new(BufReader::new(error.as_bytes()), sink());
+            assert_eq!(wire.request("example", None).await, Err(expected));
+        }
     }
 
     #[tokio::test]

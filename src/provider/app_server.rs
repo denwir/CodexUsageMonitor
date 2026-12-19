@@ -22,6 +22,8 @@ use super::protocol::{self, Account, Wire};
 use crate::history::Capture;
 
 const EVENT_COOLDOWN: Duration = Duration::from_secs(5);
+// Keep a manual retry responsive without letting repeated clicks defeat backoff.
+const MANUAL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 const CHILD_GRACE: Duration = Duration::from_millis(750);
 const NPM_CODEX_VENDOR: &str =
     "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc";
@@ -36,6 +38,7 @@ pub enum ProviderError {
     InvalidMessage,
     FrameTooLarge,
     Unauthorized,
+    UnsupportedAccount,
     Unsupported,
     AccountChanged,
     Server(i64),
@@ -45,7 +48,9 @@ impl ProviderError {
     fn failure(self) -> Failure {
         match self {
             Self::Unauthorized => Failure::Unauthorized,
-            Self::ExecutableNotFound | Self::Unsupported => Failure::Unsupported,
+            Self::ExecutableNotFound | Self::UnsupportedAccount | Self::Unsupported => {
+                Failure::Unsupported
+            }
             _ => Failure::Offline,
         }
     }
@@ -53,7 +58,10 @@ impl ProviderError {
     fn invalidate_account(self) -> bool {
         matches!(
             self,
-            Self::Unauthorized | Self::Unsupported | Self::AccountChanged
+            Self::Unauthorized
+                | Self::UnsupportedAccount
+                | Self::Unsupported
+                | Self::AccountChanged
         )
     }
 }
@@ -68,9 +76,15 @@ pub struct ProviderUpdate {
     pub notification_scope: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Refresh {
+    Manual,
+    Scheduled,
+}
+
 pub struct Worker {
     pub updates: watch::Receiver<ProviderUpdate>,
-    refresh: mpsc::Sender<()>,
+    refresh: mpsc::Sender<Refresh>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -153,8 +167,8 @@ impl Worker {
         }
     }
 
-    pub fn request_refresh(&self) {
-        let _ = self.refresh.try_send(());
+    pub fn request_refresh(&self, request: Refresh) {
+        let _ = self.refresh.try_send(request);
     }
 
     pub async fn shutdown(self) -> Result<(), tokio::task::JoinError> {
@@ -231,7 +245,7 @@ struct WorkerLoop<C, F> {
     deadline: Duration,
     clock: C,
     connect: F,
-    requests: mpsc::Receiver<()>,
+    requests: mpsc::Receiver<Refresh>,
     stopped: oneshot::Receiver<()>,
     publish: watch::Sender<ProviderUpdate>,
     #[cfg(windows)]
@@ -244,6 +258,7 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
         let mut account_key = None;
         let mut update = ProviderUpdate::default();
         let mut failures = 0_u32;
+        let mut last_manual_retry: Option<Instant> = None;
         let jitter = RandomState::new();
 
         'work: loop {
@@ -343,8 +358,14 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
                         let _ = self.requests.try_recv();
                         continue 'work;
                     },
-                    request = self.requests.recv() => {
-                        if request.is_some() && failures == 0 {
+                    Some(request) = self.requests.recv() => {
+                        if failures == 0 {
+                            continue 'work;
+                        }
+                        if request == Refresh::Manual
+                            && last_manual_retry.is_none_or(|last| last.elapsed() >= MANUAL_RETRY_COOLDOWN)
+                        {
+                            last_manual_retry = Some(Instant::now());
                             continue 'work;
                         }
                     },
@@ -658,7 +679,7 @@ mod windows_tests {
         })
         .await
         .unwrap();
-        worker.request_refresh();
+        worker.request_refresh(Refresh::Manual);
         timeout(TEST_DEADLINE, async {
             while trace.read() != "read\nrouting\nread\n" {
                 sleep(Duration::from_millis(20)).await;
@@ -701,13 +722,48 @@ mod windows_tests {
         let mut worker = start(move || fixture("wait", Some(&path)));
         trace.wait_for_read().await;
         for _ in 0..10 {
-            worker.request_refresh();
+            worker.request_refresh(Refresh::Manual);
         }
         fs::write(trace.release(), []).unwrap();
         status(&mut worker, Connection::Online).await;
         sleep(Duration::from_millis(150)).await;
         worker.shutdown().await.unwrap();
         assert_eq!(trace.read(), "read\neof\n");
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_bypasses_backoff_once_but_scheduled_refresh_does_not() {
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let mut worker = start(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(ProviderError::CannotStart)
+        });
+
+        status(&mut worker, Connection::Offline).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        worker.request_refresh(Refresh::Scheduled);
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        worker.request_refresh(Refresh::Manual);
+        timeout(
+            Duration::from_secs(3),
+            worker.updates.wait_for(|update| {
+                update.state.connection() == Connection::Offline
+                    && attempts.load(Ordering::SeqCst) == 2
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        for _ in 0..10 {
+            worker.request_refresh(Refresh::Manual);
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        worker.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -768,7 +824,7 @@ mod windows_tests {
         ] {
             let mut worker = start(move || fixture(mode, None));
             let online = status(&mut worker, Connection::Online).await;
-            worker.request_refresh();
+            worker.request_refresh(Refresh::Manual);
             let offline = status(&mut worker, Connection::Offline).await;
             assert_eq!(offline.error, Some(error));
             assert_ne!(offline.account_epoch, online.account_epoch);
