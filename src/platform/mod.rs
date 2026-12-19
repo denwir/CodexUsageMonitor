@@ -654,7 +654,7 @@ impl App {
                     self.observe_smart_analytics();
                     self.show_reserved_notifications();
                     if let Some(dialog) = &self.dialog {
-                        dialog.set_history_message(self.history_label().unwrap_or(""));
+                        dialog.set_history_message(self.history_settings_label());
                     }
                     self.invalidate();
                 }
@@ -1414,7 +1414,7 @@ impl App {
                 if let Some(monitors) = &self.monitors {
                     dialog.update_monitors(monitors.monitors());
                 }
-                dialog.set_history_message(self.history_label().unwrap_or(""));
+                dialog.set_history_message(self.history_settings_label());
                 self.dialog = Some(dialog);
             }
             Err(error) => self.settings_error(&error.to_string()),
@@ -1602,6 +1602,7 @@ impl App {
                 self.appearance.palette,
                 system_is_dark(self.system_ui.as_ref()),
             );
+            dialog.set_history_message(self.history_settings_label());
         }
         self.configure_widget();
         if self.monitors.is_some() {
@@ -1719,6 +1720,21 @@ impl App {
         }
     }
 
+    fn history_settings_label(&self) -> &'static str {
+        let status = self.history.as_ref().map(History::status);
+        let collecting = status == Some(history::Status::Ready) && self.history_is_collecting();
+        settings::history_storage_status(&self.locale, status, collecting)
+    }
+
+    fn history_is_collecting(&self) -> bool {
+        self.current_analytics().is_some_and(|snapshot| {
+            snapshot
+                .windows
+                .iter()
+                .any(|window| window.forecast == Forecast::Collecting)
+        })
+    }
+
     fn history_label(&self) -> Option<&'static str> {
         if !self.config.history.enabled {
             return Some(local(&self.locale, "История выключена", "History disabled"));
@@ -1733,14 +1749,7 @@ impl App {
             Some(history::Status::Cleared) => {
                 Some(local(&self.locale, "История очищена", "History cleared"))
             }
-            Some(history::Status::Ready)
-                if self.current_analytics().is_some_and(|snapshot| {
-                    snapshot
-                        .windows
-                        .iter()
-                        .any(|window| window.forecast == Forecast::Collecting)
-                }) =>
-            {
+            Some(history::Status::Ready) if self.history_is_collecting() => {
                 Some(local(&self.locale, "Сбор статистики", "Collecting history"))
             }
             None => Some(local(

@@ -13,7 +13,7 @@ use windows::{
                 DRAWITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_COMBOBOX,
             },
             HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled},
+            Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -21,10 +21,16 @@ use windows::{
     core::{Error, Result},
 };
 
-use crate::ui::{Font, Palette, Rgb, Tokens, px};
+use crate::{
+    config::Locale,
+    ui::{Font, Palette, Rgb, Tokens, px},
+};
 
 use super::super::{colorref, menu::native::resolve_font, widget::Object};
-use super::{FOOTER, FORM_WIDTH, NAV, SAVE, Section, fit_window};
+use super::{
+    CHARTS, FOOTER, FORECAST, FORM_WIDTH, HISTORY, HISTORY_DEPENDENCY, NAV, PACE, SAVE, Section,
+    fit_window, history_dependency_text, wide,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -49,6 +55,7 @@ pub(super) struct Control {
 
 pub(super) struct Pages {
     pub selected: Section,
+    pub locale: Locale,
     pub heights: [[i32; 2]; 9],
     pub monitors: super::monitor_editor::Editor,
 }
@@ -57,6 +64,7 @@ pub(super) struct Appearance {
     palette: Cell<Palette>,
     dpi: Cell<u32>,
     font_tokens: Font,
+    locale: Locale,
     fonts: RefCell<[Object; 5]>,
     section: Cell<Section>,
     heights: [[i32; 2]; 9],
@@ -87,6 +95,7 @@ impl Appearance {
             palette: Cell::new(palette),
             dpi: Cell::new(dpi),
             font_tokens: tokens.font.clone(),
+            locale: pages.locale,
             fonts: RefCell::new(fonts(&tokens.font, dpi)?),
             edit_brush: RefCell::new(brush(palette.control)?),
             controls,
@@ -123,7 +132,26 @@ impl Appearance {
         }
         self.caption(hwnd);
         self.apply_fonts(&self.fonts.borrow());
+        self.sync_history_draft();
         self.select(hwnd, self.section.get())
+    }
+
+    pub(super) fn sync_history_draft(&self) {
+        // SAFETY: These native children belong to the same settings form and UI thread.
+        unsafe {
+            let item = |id| GetDlgItem(Some(self.form), id as i32);
+            let Ok(history) = item(HISTORY) else { return };
+            let enabled = SendMessageW(history, BM_GETCHECK, None, None).0 == 1;
+            for id in [FORECAST, PACE, CHARTS] {
+                if let Ok(checkbox) = item(id) {
+                    let _ = EnableWindow(checkbox, enabled);
+                }
+            }
+            if let Ok(hint) = item(HISTORY_DEPENDENCY) {
+                let text = wide(history_dependency_text(&self.locale, enabled));
+                let _ = SetWindowTextW(hint, windows::core::PCWSTR(text.as_ptr()));
+            }
+        }
     }
 
     pub fn set_palette(&self, hwnd: HWND, palette: Palette) {
@@ -474,7 +502,8 @@ impl Appearance {
             };
             let radius = px(self.radius, dpi);
             let body = self.fonts.borrow()[2].0;
-            let mut ink = if IsWindowEnabled(hwnd).as_bool() {
+            let enabled = IsWindowEnabled(hwnd).as_bool();
+            let mut ink = if enabled {
                 palette.text
             } else {
                 palette.secondary
@@ -516,7 +545,7 @@ impl Appearance {
                         right: x + size,
                         bottom: y + size,
                     };
-                    let color = if marked {
+                    let color = if marked && enabled {
                         palette.accent
                     } else {
                         palette.control
@@ -524,7 +553,11 @@ impl Appearance {
                     painter.frame(mark, color, edge, px(3, dpi));
                     if marked {
                         painter.line(
-                            palette.on_accent,
+                            if enabled {
+                                palette.on_accent
+                            } else {
+                                palette.secondary
+                            },
                             &[
                                 POINT {
                                     x: x + px(3, dpi),
@@ -898,6 +931,9 @@ pub(super) unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 WM_COMMAND if hwnd == state.form => {
                     let code = (wp.0 >> 16) as u32;
                     let id = wp.0 & 0xffff;
+                    if id == HISTORY && code == BN_CLICKED {
+                        state.sync_history_draft();
+                    }
                     if matches!(code, BN_CLICKED | CBN_SELCHANGE)
                         && (super::monitor_editor::MODE..=super::monitor_editor::FALLBACK)
                             .contains(&id)
