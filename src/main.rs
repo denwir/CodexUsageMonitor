@@ -64,7 +64,12 @@ fn main() -> ExitCode {
             if !tray {
                 codex_usage_monitor::platform::detach_console();
             }
-            return match codex_usage_monitor::platform::run_tray(config, config_path, is_portable) {
+            return match codex_usage_monitor::platform::run_tray(
+                config,
+                config_path,
+                issue,
+                is_portable,
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("Область уведомлений недоступна ({error}).");

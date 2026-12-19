@@ -48,7 +48,10 @@ use windows::{
 
 use crate::{
     analytics::Forecast,
-    config::{Config, DashboardMode, Locale, Mode, MonitorMode, ProviderConfig, Theme, UiConfig},
+    config::{
+        Config, ConfigIssue, ConfigRecovery, DashboardMode, Locale, Mode, MonitorMode,
+        ProviderConfig, Theme, UiConfig,
+    },
     domain::{
         clock::{Clock, SystemClock},
         notifications::{Crossings, SmartAlerts},
@@ -154,7 +157,91 @@ pub fn detach_console() {
     }
 }
 
-pub fn run_tray(config: Config, config_path: Option<PathBuf>, portable: bool) -> Result<()> {
+fn offer_config_recovery(path: &Path, issue: ConfigIssue, locale: &Locale) {
+    let title = wide(local(
+        locale,
+        "Настройки Codex Usage",
+        "Codex Usage settings",
+    ));
+    let show = |text: &str, flags| {
+        let text = wide(text);
+        // SAFETY: Both strings remain valid for the modal call, before the app creates its windows.
+        unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), flags) }
+    };
+    let recovery = if issue == ConfigIssue::Unreadable {
+        None
+    } else {
+        ConfigRecovery::prepare(path).ok()
+    };
+    let Some(recovery) = recovery else {
+        show(
+            &format!(
+                "{}\n\n{}",
+                local(
+                    locale,
+                    "Не удалось прочитать или безопасно заменить настройки. Файл не изменён. Приложение запустится с настройками по умолчанию. Проверьте файл и перезапустите приложение.",
+                    "Settings could not be read or safely replaced. The file was not changed. The app will start with defaults. Check the file and restart the app.",
+                ),
+                path.display()
+            ),
+            MB_OK | MB_ICONWARNING,
+        );
+        return;
+    };
+    let answer = show(
+        &format!(
+            "{}\n\n{}\n\n{}",
+            local(
+                locale,
+                "Файл настроек повреждён или содержит неподдерживаемые параметры.",
+                "The settings file is damaged or contains unsupported values.",
+            ),
+            path.display(),
+            local(
+                locale,
+                "Создать резервную копию рядом и сбросить настройки? Если выбрать «Нет», файл останется без изменений, а приложение запустится с настройками по умолчанию.",
+                "Back up the file next to the original and reset settings? Choose No to keep the file unchanged and start with defaults.",
+            )
+        ),
+        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+    );
+    if answer != IDYES {
+        return;
+    }
+    match recovery.backup_and_reset() {
+        Ok(backup) => show(
+            &format!(
+                "{}\n\n{}",
+                local(
+                    locale,
+                    "Настройки сброшены. Исходный файл сохранён здесь:",
+                    "Settings reset. The original file was backed up here:",
+                ),
+                backup.display()
+            ),
+            MB_OK | MB_ICONINFORMATION,
+        ),
+        Err(error) => show(
+            &format!(
+                "{}\n\n{}",
+                local(
+                    locale,
+                    "Не удалось сбросить настройки. Приложение запустится с настройками по умолчанию.",
+                    "Could not reset settings. The app will start with defaults.",
+                ),
+                error
+            ),
+            MB_OK | MB_ICONERROR,
+        ),
+    };
+}
+
+pub fn run_tray(
+    config: Config,
+    config_path: Option<PathBuf>,
+    config_issue: Option<ConfigIssue>,
+    portable: bool,
+) -> Result<()> {
     let tokens = Tokens::load().map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     // SAFETY: Startup creates Win32/COM resources on the message-loop thread, and RAII
     // wrappers drop them before the apartment and process exit.
@@ -175,6 +262,9 @@ pub fn run_tray(config: Config, config_path: Option<PathBuf>, portable: bool) ->
             return Err(Error::new(E_FAIL, "Notification window is still starting"));
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+        if let (Some(path), Some(issue)) = (config_path.as_deref(), config_issue) {
+            offer_config_recovery(path, issue, &config.ui.locale);
+        }
         RoInitialize(RO_INIT_SINGLETHREADED)?;
         let _apartment = Apartment;
         let module = HINSTANCE(GetModuleHandleW(None)?.0);

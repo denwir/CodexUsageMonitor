@@ -549,6 +549,64 @@ impl StagedConfig {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) struct ConfigRecovery {
+    path: PathBuf,
+    original: Vec<u8>,
+}
+
+#[cfg(any(windows, test))]
+impl ConfigRecovery {
+    pub(crate) fn prepare(path: &Path) -> io::Result<Self> {
+        let original = Config::writable_bytes(path)?.ok_or_else(Config::changed_on_disk)?;
+        if std::str::from_utf8(&original).is_ok_and(|text| Config::parse(text).is_ok()) {
+            return Err(Config::changed_on_disk());
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            original,
+        })
+    }
+
+    pub(crate) fn backup_and_reset(self) -> io::Result<PathBuf> {
+        use std::io::Write;
+
+        self.check_original()?;
+        let replacement = Config::default().stage_file(&self.path)?;
+        let directory = Config::directory(&self.path);
+        let mut backup = tempfile::Builder::new()
+            .prefix("config-invalid-")
+            .suffix(".toml.bak")
+            .tempfile_in(directory)?;
+        backup.write_all(&self.original)?;
+        backup.as_file().sync_all()?;
+        self.check_original()?;
+        let (file, backup_path) = backup.keep()?;
+        drop(file);
+
+        // Retain the backup if the final replacement fails or an editor changed the file.
+        if let Err(error) = self.check_original().and_then(|()| {
+            replacement
+                .persist(&self.path)
+                .map(|_| ())
+                .map_err(Into::into)
+        }) {
+            return Err(io::Error::other(format!(
+                "{error}\n{}",
+                backup_path.display()
+            )));
+        }
+        Ok(backup_path)
+    }
+
+    fn check_original(&self) -> io::Result<()> {
+        if Config::writable_bytes(&self.path)?.as_deref() != Some(self.original.as_slice()) {
+            return Err(Config::changed_on_disk());
+        }
+        Ok(())
+    }
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigIssue> {
         let invalid = ConfigIssue::InvalidToml;
@@ -611,6 +669,9 @@ impl Config {
         let result = match fs::read_to_string(path) {
             Ok(text) => Self::parse(&text),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                Err(ConfigIssue::InvalidToml)
+            }
             Err(_) => Err(ConfigIssue::Unreadable),
         };
         match result {
@@ -621,7 +682,6 @@ impl Config {
 
     #[cfg(any(windows, test))]
     pub(crate) fn stage(&self, path: &Path, previous: &Self) -> io::Result<StagedConfig> {
-        use std::io::Write;
         self.validate()
             .map_err(|issue| io::Error::new(io::ErrorKind::InvalidInput, format!("{issue:?}")))?;
         let original = Self::writable_text(path)?;
@@ -636,24 +696,45 @@ impl Config {
                 return Err(Self::changed_on_disk());
             }
         }
-        let directory = path
-            .parent()
+        let file = self.stage_file(path)?;
+        Ok(StagedConfig { file, original })
+    }
+
+    #[cfg(any(windows, test))]
+    fn directory(path: &Path) -> &Path {
+        path.parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+            .unwrap_or(Path::new("."))
+    }
+
+    #[cfg(any(windows, test))]
+    fn stage_file(&self, path: &Path) -> io::Result<NamedTempFile> {
+        use std::io::Write;
+        let directory = Self::directory(path);
         fs::create_dir_all(directory)?;
         let encoded = toml::to_string_pretty(self)
             .map_err(|_| io::Error::other("could not serialize configuration"))?;
         let mut file = NamedTempFile::new_in(directory)?;
         file.write_all(encoded.as_bytes())?;
         file.as_file().sync_all()?;
-        Ok(StagedConfig { file, original })
+        Ok(file)
     }
 
     #[cfg(any(windows, test))]
     fn writable_text(path: &Path) -> io::Result<Option<String>> {
+        Self::writable_bytes(path)?
+            .map(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+            })
+            .transpose()
+    }
+
+    #[cfg(any(windows, test))]
+    fn writable_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() && !metadata.permissions().readonly() => {
-                fs::read_to_string(path).map(Some)
+                fs::read(path).map(Some)
             }
             Ok(_) => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -667,6 +748,75 @@ impl Config {
     #[cfg(any(windows, test))]
     fn changed_on_disk() -> io::Error {
         io::Error::other("configuration changed on disk; restart the app before editing")
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn recovers_invalid_toml_and_utf8_with_byte_for_byte_backups() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let mut backups = Vec::new();
+        for invalid in [
+            &b"[ui\nmode = 'tray'\r\n"[..],
+            &b"\xff\xfe"[..],
+            &b"[history]\nretention_days = 5\n"[..],
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(Config::load(&path).1.is_some());
+            let recovery = ConfigRecovery::prepare(&path).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+            assert!(Config::default().stage(&path, &Config::default()).is_err());
+            let backup = recovery.backup_and_reset().unwrap();
+            assert_ne!(backup, path);
+            assert_eq!(backup.parent(), path.parent());
+            assert_eq!(fs::read(&backup).unwrap(), invalid);
+            assert_eq!(Config::load(&path), (Config::default(), None));
+            let changed = Config::parse("[general]\nnotifications = true").unwrap();
+            changed
+                .stage(&path, &Config::default())
+                .unwrap()
+                .commit(&path)
+                .unwrap();
+            assert_eq!(Config::load(&path), (changed, None));
+            backups.push((backup, invalid));
+        }
+        for (backup, invalid) in backups {
+            assert_eq!(fs::read(backup).unwrap(), invalid);
+        }
+    }
+
+    #[test]
+    fn refuses_valid_missing_or_changed_config_without_creating_a_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        assert!(ConfigRecovery::prepare(&path).is_err());
+        fs::write(&path, "[ui").unwrap();
+        let recovery = ConfigRecovery::prepare(&path).unwrap();
+        let edited = "[general]\nnotifications = true";
+        fs::write(&path, edited).unwrap();
+        assert!(recovery.backup_and_reset().is_err());
+        assert!(ConfigRecovery::prepare(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn refuses_read_only_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(&path, "[ui").unwrap();
+        let original_permissions = fs::metadata(&path).unwrap().permissions();
+        let mut permissions = original_permissions.clone();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        let rejected = ConfigRecovery::prepare(&path).is_err();
+        fs::set_permissions(&path, original_permissions).unwrap();
+        assert!(rejected);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[ui");
     }
 }
 
