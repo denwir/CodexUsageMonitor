@@ -144,7 +144,7 @@ pub(crate) enum Insight {
     Stale,
     Unavailable,
     Partial,
-    Critical { minutes: u64 },
+    Critical { kind: WindowKind, minutes: u64 },
     Risk,
     HighPace,
     OnTrack,
@@ -161,7 +161,8 @@ pub(crate) fn insight(
 ) -> Insight {
     let active = matches!(view.connection, Connection::Online | Connection::Refreshing);
     let fresh = active && view.freshness == Freshness::Fresh;
-    let windows = [WindowKind::FiveHours, WindowKind::SevenDays].map(|kind| {
+    let kinds = [WindowKind::FiveHours, WindowKind::SevenDays];
+    let windows = kinds.map(|kind| {
         view.snapshot
             .and_then(|snapshot| snapshot.window(kind))
             .filter(|window| window.reset_status(now) != ResetStatus::AwaitingRefresh)
@@ -180,31 +181,35 @@ pub(crate) fn insight(
     if !fresh || windows.iter().all(Option::is_none) {
         return Insight::Unavailable;
     }
-    if windows.iter().any(Option::is_none) {
-        return Insight::Partial;
-    }
     let forecast_enabled = options.show_forecast && analytics.forecast_enabled;
     let pace_enabled = options.show_pace && analytics.pace_enabled;
-    let forecasts = data.map(|window| {
-        window
+    let forecasts = [0, 1].map(|i| {
+        windows[i]
+            .and(data[i])
             .filter(|w| matches!(w.confidence, Confidence::Medium | Confidence::High))
             .map(|w| w.forecast)
     });
     if forecast_enabled {
-        let critical = forecasts
+        let critical = kinds
             .into_iter()
-            .flatten()
-            .filter_map(|forecast| match forecast {
-                Forecast::Critical { hours } => Some((hours * 60.0).ceil() as u64),
+            .zip(forecasts)
+            .filter_map(|(kind, forecast)| match forecast {
+                Some(Forecast::Critical { hours }) => Some((kind, hours)),
                 _ => None,
             })
-            .min();
-        if let Some(minutes) = critical {
-            return Insight::Critical { minutes };
+            .min_by(|(_, a), (_, b)| a.total_cmp(b));
+        if let Some((kind, hours)) = critical {
+            return Insight::Critical {
+                kind,
+                minutes: (hours * 60.0).ceil() as u64,
+            };
         }
-        if forecasts.contains(&Some(Forecast::AtRisk)) {
-            return Insight::Risk;
-        }
+    }
+    if windows.iter().any(Option::is_none) {
+        return Insight::Partial;
+    }
+    if forecast_enabled && forecasts.contains(&Some(Forecast::AtRisk)) {
+        return Insight::Risk;
     }
     if pace_enabled
         && data.into_iter().flatten().any(|window| {
@@ -305,7 +310,10 @@ mod tests {
         );
         assert_eq!(
             evaluate(fresh(&reading), options, both),
-            Insight::Critical { minutes: 45 }
+            Insight::Critical {
+                kind: WindowKind::SevenDays,
+                minutes: 45
+            }
         );
         let risk = WindowAnalytics {
             forecast: Forecast::AtRisk,
@@ -337,6 +345,148 @@ mod tests {
         assert_eq!(
             evaluate(fresh(&reading), options, [Some(&stable), None]),
             Insight::Collecting
+        );
+    }
+
+    #[test]
+    fn critical_insight_uses_only_the_confirmed_window_on_partial_reads() {
+        let critical = WindowAnalytics {
+            confidence: Confidence::Medium,
+            forecast: Forecast::Critical { hours: 0.75 },
+            ..Default::default()
+        };
+        let orphan = WindowAnalytics {
+            forecast: Forecast::Critical { hours: 0.25 },
+            confidence: Confidence::High,
+            ..Default::default()
+        };
+        let initial = snapshot(80.0, 60.0);
+        for (kind, reading, data) in [
+            (
+                WindowKind::FiveHours,
+                UsageSnapshot {
+                    long: None,
+                    ..initial.clone()
+                },
+                [Some(&critical), Some(&orphan)],
+            ),
+            (
+                WindowKind::SevenDays,
+                UsageSnapshot {
+                    short: None,
+                    ..initial.clone()
+                },
+                [Some(&orphan), Some(&critical)],
+            ),
+        ] {
+            assert_eq!(
+                insight(
+                    &fresh(&reading),
+                    data,
+                    DashboardConfig::default(),
+                    AnalyticsConfig::default(),
+                    UNIX_EPOCH
+                ),
+                Insight::Critical { kind, minutes: 45 }
+            );
+        }
+    }
+
+    #[test]
+    fn partial_reads_retain_freshness_exhaustion_and_forecast_guards() {
+        let mut reading = snapshot(80.0, 50.0);
+        reading.long = None;
+        let critical = WindowAnalytics {
+            confidence: Confidence::High,
+            forecast: Forecast::Critical { hours: 0.5 },
+            ..Default::default()
+        };
+        let evaluate =
+            |view: UsageView<'_>, known: Option<&WindowAnalytics>, options, analytics| {
+                insight(
+                    &view,
+                    [known, Some(&critical)],
+                    options,
+                    analytics,
+                    UNIX_EPOCH,
+                )
+            };
+        let options = DashboardConfig::default();
+        let analytics = AnalyticsConfig::default();
+        assert_eq!(
+            evaluate(fresh(&reading), None, options, analytics),
+            Insight::Partial
+        );
+        for (confidence, forecast) in [
+            (Confidence::Low, critical.forecast),
+            (Confidence::High, Forecast::AtRisk),
+            (Confidence::High, Forecast::Safe),
+        ] {
+            let known = WindowAnalytics {
+                confidence,
+                forecast,
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate(fresh(&reading), Some(&known), options, analytics),
+                Insight::Partial
+            );
+        }
+        assert_eq!(
+            evaluate(
+                fresh(&reading),
+                Some(&critical),
+                DashboardConfig {
+                    show_forecast: false,
+                    ..options
+                },
+                analytics
+            ),
+            Insight::Partial
+        );
+        assert_eq!(
+            evaluate(
+                fresh(&reading),
+                Some(&critical),
+                options,
+                AnalyticsConfig {
+                    forecast_enabled: false,
+                    ..analytics
+                }
+            ),
+            Insight::Partial
+        );
+
+        // A reset-pending sibling is not a source of a current forecast.
+        reading.long = Some(LimitWindow {
+            reset_at_utc: Some(UNIX_EPOCH),
+            ..reading.short.unwrap()
+        });
+        assert_eq!(
+            evaluate(fresh(&reading), None, options, analytics),
+            Insight::Partial
+        );
+        reading.short.as_mut().unwrap().remaining = RemainingPercent::new(0.0).unwrap();
+        assert_eq!(
+            evaluate(fresh(&reading), Some(&critical), options, analytics),
+            Insight::Exhausted
+        );
+        assert_eq!(
+            evaluate(
+                UsageView {
+                    freshness: Freshness::Stale,
+                    ..fresh(&reading)
+                },
+                Some(&critical),
+                options,
+                analytics
+            ),
+            Insight::Stale
+        );
+        reading.short = None;
+        assert_eq!(
+            evaluate(fresh(&reading), Some(&critical), options, analytics),
+            Insight::Unavailable
         );
     }
 

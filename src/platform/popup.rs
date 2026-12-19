@@ -904,14 +904,20 @@ impl Renderer {
                 .to_owned(),
                 palette.secondary,
             ),
-            Insight::Critical { minutes } => (
-                format!(
-                    "{} · ≈{}",
-                    local(locale, "Возможное исчерпание", "May run out in"),
-                    duration_label(minutes, locale)
-                ),
-                palette.critical,
-            ),
+            Insight::Critical { kind, minutes } => {
+                let limit = match kind {
+                    WindowKind::FiveHours => "5H",
+                    WindowKind::SevenDays => "7D",
+                };
+                (
+                    format!(
+                        "{limit} · {} ≈{}",
+                        local(locale, "может закончиться через", "may run out in"),
+                        duration_label(minutes, locale)
+                    ),
+                    palette.critical,
+                )
+            }
             Insight::Risk => (
                 local(
                     locale,
