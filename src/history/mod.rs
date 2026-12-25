@@ -146,6 +146,11 @@ impl History {
         retry_interval: Duration,
         notify: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        // The path is immutable for this process. Without one there is no
+        // possible clear target or persistent notification reservation. Let
+        // the caller use the storage-unavailable UI and legacy tray fallback.
+        let path = path
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No history database path"))?;
         let (events, incoming) = mpsc::sync_channel(16);
         let (control, settings) = watch::channel(Control {
             config,
@@ -173,7 +178,7 @@ impl History {
             .name("usage-history".into())
             .spawn(move || {
                 run(
-                    path.as_deref(),
+                    &path,
                     incoming,
                     settings,
                     (publish, analyze, deliver),
@@ -270,21 +275,13 @@ fn prepare_parent(path: &Path) -> io::Result<()> {
 impl ClearBarrier {
     fn advance(
         &mut self,
-        path: Option<&Path>,
+        path: &Path,
         request: u64,
         store: &mut Option<Store>,
     ) -> Result<bool, Status> {
         if self.inspected && !self.marked && request == self.acknowledged {
             return Ok(false);
         }
-        let Some(path) = path else {
-            self.inspected = true;
-            return if request == self.acknowledged {
-                Ok(false)
-            } else {
-                Err(Status::Unavailable)
-            };
-        };
         let marker = path.with_extension("clear-pending");
         if !self.inspected {
             self.marked = marker.try_exists().map_err(|_| Status::Unavailable)?;
@@ -330,7 +327,7 @@ impl ClearBarrier {
 }
 
 fn run(
-    path: Option<&Path>,
+    path: &Path,
     incoming: Receiver<Event>,
     settings: watch::Receiver<Control>,
     outputs: (
@@ -387,7 +384,6 @@ fn run(
         let mut delivery_ready = false;
         let next = if control.config.enabled || control.notifications || clear {
             let result = (|| -> Result<(), ()> {
-                let path = path.ok_or(())?;
                 if store.is_none() && (retry || clear) {
                     last_attempt = Some(now);
                     prepare_parent(path).map_err(|_| ())?;
@@ -629,6 +625,21 @@ pub(crate) fn path(
 mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn no_history_path_never_creates_a_worker_or_clear_queue() {
+        // The tray starts even without LOCALAPPDATA or a portable config path.
+        for portable in [false, true] {
+            for enabled in [false, true] {
+                let config = HistoryConfig {
+                    enabled,
+                    ..HistoryConfig::default()
+                };
+                let result = History::start(path(None, None, portable), config, true, || {});
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::NotFound));
+            }
+        }
+    }
 
     #[test]
     fn disabled_history_preserves_existing_rows_and_can_be_cleared() {

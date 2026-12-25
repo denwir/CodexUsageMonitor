@@ -789,3 +789,5 @@ Windows 11 Pro x64, 26H2, build 26300.9974, AMD Ryzen 7 5700X3D, 16 логиче
 ## Audit follow-up: clear barrier and draft verification
 
 Synthetic worker tests cover queued observations/notification reservations during a locked clear and orderly restart before unlock. Run bash tests/verify-draft.sh for offline draft retry and refusal cases. Opening Tray Settings now starts asynchronous topology discovery immediately. Windows UI interactions remain manual acceptance scenarios.
+
+- Without a history path the app stays live without a history queue. Tray settings distinguishes an unknown monitor list from an empty completed scan without polling while closed. The release-validation job exercises draft verification with a command-recording mock, checking failures at the expected step.

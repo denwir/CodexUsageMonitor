@@ -16,6 +16,8 @@ jobs:
           fetch-depth: 0
       - name: Require a commit from main
         run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - name: Test draft verification without publishing
+        run: bash tests/verify-draft.sh
       - name: Validate release version
         run: python3 scripts/check-release-version.py "$GITHUB_REF_NAME"
   audit:
