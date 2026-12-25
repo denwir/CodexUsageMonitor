@@ -243,8 +243,89 @@ impl Drop for History {
         self.control.send_modify(|current| current.stop = true);
         let _ = self.capture.events.try_send(Event::Wake);
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
+    }
+}
+
+// A zero-content sidecar lives outside SQLite so a locked DB cannot swallow a
+// deletion request. The worker is its only writer. A crash between DELETE and
+// unlink can only repeat an empty DELETE: no new samples pass this barrier.
+#[derive(Default)]
+struct ClearBarrier {
+    inspected: bool,
+    marked: bool,
+    committed: bool,
+    acknowledged: u64,
+}
+
+fn prepare_parent(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+impl ClearBarrier {
+    fn advance(
+        &mut self,
+        path: Option<&Path>,
+        request: u64,
+        store: &mut Option<Store>,
+    ) -> Result<bool, Status> {
+        if self.inspected && !self.marked && request == self.acknowledged {
+            return Ok(false);
+        }
+        let Some(path) = path else {
+            self.inspected = true;
+            return if request == self.acknowledged {
+                Ok(false)
+            } else {
+                Err(Status::Unavailable)
+            };
+        };
+        let marker = path.with_extension("clear-pending");
+        if !self.inspected {
+            self.marked = marker.try_exists().map_err(|_| Status::Unavailable)?;
+            self.inspected = true;
+        }
+        if !self.marked {
+            if request == self.acknowledged {
+                return Ok(false);
+            }
+            prepare_parent(&marker).map_err(|_| Status::Unavailable)?;
+            std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(&marker)
+                .and_then(|file| file.sync_all())
+                .map_err(|_| Status::Unavailable)?;
+            self.marked = true;
+        }
+        if !self.committed {
+            let db = match store {
+                Some(db) => db,
+                None => store.insert(Store::open(path).map_err(|_| Status::ClearPending)?),
+            };
+            // Keep a healthy connection on SQLITE_BUSY, but retry opening on
+            // other errors (for example after a database is restored).
+            if let Err(error) = db.clear() {
+                if !matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) {
+                    *store = None;
+                }
+                return Err(Status::ClearPending);
+            }
+            self.committed = true;
+        }
+        std::fs::remove_file(&marker).map_err(|_| Status::ClearPending)?;
+        self.marked = false;
+        self.committed = false;
+        self.acknowledged = request;
+        Ok(true)
     }
 }
 
@@ -263,9 +344,8 @@ fn run(
 ) {
     let (status, analysis, deliver) = outputs;
     let mut store = None;
-    let mut cleared = 0;
+    let mut barrier = ClearBarrier::default();
     let mut last_attempt = None::<Instant>;
-    let mut clear_attempt = None::<(u64, Instant)>;
     let mut usage_prune = None::<(u8, Instant)>;
     let mut notice_prune = None::<Instant>;
     let mut previous: Option<Seen> = None;
@@ -273,7 +353,33 @@ fn run(
     let mut event = Event::Wake;
     loop {
         let control = *settings.borrow();
-        let clear = cleared != control.clear;
+        let clear = match barrier.advance(path, control.clear, &mut store) {
+            Ok(cleared) => cleared,
+            Err(pending) => {
+                let changed = status.send_if_modified(|current| {
+                    let changed = *current != pending;
+                    *current = pending;
+                    changed
+                });
+                let invalidated = analysis.send_replace(None).is_some();
+                if changed || invalidated {
+                    notify();
+                }
+                // Do not dequeue or persist inputs across an uncommitted clear.
+                // Keep the current input and bounded channel intact; accepted
+                // inputs are processed in order and re-check their generation.
+                // Shutdown wakes this wait without consuming the durable intent.
+                if settings.borrow().stop {
+                    break;
+                }
+                thread::park_timeout(retry_interval);
+                continue;
+            }
+        };
+        if clear {
+            previous = None;
+            interrupted = true;
+        }
         let now = Instant::now();
         let retry =
             last_attempt.is_none_or(|attempt| now.duration_since(attempt) >= retry_interval);
@@ -281,33 +387,13 @@ fn run(
         let mut delivery_ready = false;
         let next = if control.config.enabled || control.notifications || clear {
             let result = (|| -> Result<(), ()> {
-                if clear {
-                    if clear_attempt.is_some_and(|(request, at)| {
-                        request == control.clear && now.duration_since(at) < retry_interval
-                    }) {
-                        return Err(());
-                    }
-                    clear_attempt = Some((control.clear, now));
-                }
                 let path = path.ok_or(())?;
                 if store.is_none() && (retry || clear) {
                     last_attempt = Some(now);
-                    if let Some(parent) = path
-                        .parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                    {
-                        std::fs::create_dir_all(parent).map_err(|_| ())?;
-                    }
+                    prepare_parent(path).map_err(|_| ())?;
                     store = Some(Store::open(path).map_err(|_| ())?);
                 }
                 let db = store.as_mut().ok_or(())?;
-                if clear {
-                    // Acknowledge only the committed DELETE, independent of later maintenance.
-                    db.clear().map_err(|_| ())?;
-                    cleared = control.clear;
-                    clear_attempt = None;
-                    previous = None;
-                }
                 if (control.config.enabled || control.notifications) && key.get().is_none() {
                     let scope_key =
                         sqlite::load_key(&path.with_extension("key")).map_err(|_| ())?;
@@ -413,11 +499,7 @@ fn run(
                 Err(()) => {
                     store = None;
                     interrupted = true;
-                    if control.clear != cleared {
-                        Status::ClearPending
-                    } else {
-                        Status::Unavailable
-                    }
+                    Status::Unavailable
                 }
             }
         } else {
@@ -603,6 +685,129 @@ mod tests {
         assert!(history.capture.generation().is_none());
         drop(history);
         assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn busy_clear_survives_worker_restart_while_disabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        drop(Store::open(&path).unwrap());
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("INSERT INTO usage_samples(recorded_at,scope_id,window_type,window_minutes,remaining_percent,reset_at) VALUES(unixepoch(),'old','5H',300,50,unixepoch()+3600); BEGIN IMMEDIATE").unwrap();
+        let start = || {
+            let (send, recv) = mpsc::channel();
+            let history = History::start_inner(
+                Some(path.clone()),
+                HistoryConfig {
+                    enabled: false,
+                    ..HistoryConfig::default()
+                },
+                false,
+                Duration::from_millis(300),
+                move || {
+                    let _ = send.send(());
+                },
+            )
+            .unwrap();
+            (history, recv)
+        };
+        let (one, before) = start();
+        one.clear();
+        before.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(one.status() == Status::ClearPending);
+        drop(one);
+        let marker = path.with_extension("clear-pending");
+        assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+        let (two, after) = start();
+        after.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(two.status() == Status::ClearPending);
+        lock.execute_batch("ROLLBACK").unwrap();
+        after.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(two.status() == Status::Cleared);
+        assert!(!marker.exists());
+        assert_eq!(
+            lock.query_row("SELECT COUNT(*) FROM usage_samples", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn busy_clear_preserves_accepted_post_clear_sample_and_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        let (send, updates) = mpsc::channel();
+        let history = History::start_inner(
+            Some(path.clone()),
+            HistoryConfig::default(),
+            true,
+            Duration::from_millis(500),
+            move || {
+                let _ = send.send(());
+            },
+        )
+        .unwrap();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("INSERT INTO usage_samples(recorded_at,scope_id,window_type,window_minutes,remaining_percent,reset_at) VALUES(unixepoch(),'old','5H',300,50,unixepoch()+3600); BEGIN IMMEDIATE").unwrap();
+        let old_generation = history.capture.generation().unwrap();
+        history.clear();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(history.status() == Status::ClearPending);
+        let observed = TimeSample {
+            monotonic: Instant::now(),
+            utc: SystemTime::now(),
+        };
+        for (generation, scope) in [
+            (old_generation, "stale"),
+            (history.capture.generation().unwrap(), "new"),
+        ] {
+            history.capture.record(
+                generation,
+                observed,
+                UsageSnapshot {
+                    short: Some(crate::domain::usage::LimitWindow {
+                        remaining: crate::domain::usage::RemainingPercent::new(80.0).unwrap(),
+                        reset_at_utc: Some(observed.utc + Duration::from_secs(3600)),
+                    }),
+                    long: None,
+                    observed_at_utc: observed.utc,
+                    source: "synthetic",
+                    account_scope: None,
+                },
+                scope.to_owned(),
+                None,
+            );
+        }
+        history.reserve(Delivery {
+            notice: Notice {
+                event: crate::domain::notifications::Event::ConnectionRestored,
+                window: None,
+                reset: None,
+                remaining: None,
+            },
+            scope: "new".into(),
+            at: observed.utc,
+            observation: None,
+        });
+        lock.execute_batch("ROLLBACK").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while history.take_deliveries().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "accepted reservation was discarded during backoff"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rows: Vec<_> = lock
+            .prepare("SELECT scope_id,connected FROM usage_samples")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![("new".to_owned(), false)]);
     }
 
     #[test]

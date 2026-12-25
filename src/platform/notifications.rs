@@ -131,10 +131,11 @@ impl App {
             let legacy = matches!(notice.event, Event::Warning | Event::Critical);
             match (&self.history, &self.notification_scope) {
                 (Some(history), Some(scope))
-                    if !matches!(
-                        history.status(),
-                        crate::history::Status::Unavailable | crate::history::Status::ClearPending
-                    ) =>
+                    if match history.status() {
+                        crate::history::Status::Unavailable => false,
+                        crate::history::Status::ClearPending => !legacy,
+                        _ => true,
+                    } =>
                 {
                     history.reserve(Delivery {
                         notice,

@@ -29,3 +29,5 @@ Initialize config, single instance, UI/tray, then worker. Shutdown cancels worke
 https://github.com/microsoft/windows-rs
 https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw
 https://learn.microsoft.com/en-us/windows/win32/direct2d/direct2d-portal
+
+A confirmed usage-history clear is journaled by the history worker in an empty sibling file, history.clear-pending, independent of SQLite locks. The worker retries before recording any new data, including after app restart while collection is disabled. Queued observations remain bounded and generation-checked. A failure to create the marker is a storage error, not a durable acknowledgement. The marker contains no user data. Notification deduplication is separate from usage-history erasure.

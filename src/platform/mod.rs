@@ -1430,13 +1430,17 @@ impl App {
             system_is_dark(self.system_ui.as_ref()),
         ) {
             Ok(dialog) => {
-                if let Some(monitors) = &self.monitors {
-                    dialog.update_monitors(monitors.monitors());
-                }
                 dialog.set_history_message(self.history_settings_label());
                 self.dialog = Some(dialog);
                 if self.config.ui.mode == Mode::Tray {
                     self.configure_widget();
+                    if let Some(monitors) = &mut self.monitors {
+                        // Start async discovery now rather than waiting for the timer.
+                        monitors.update(&self.config.ui);
+                    }
+                }
+                if let (Some(dialog), Some(monitors)) = (&self.dialog, &self.monitors) {
+                    dialog.update_monitors(monitors.monitors());
                 }
             }
             Err(error) => self.settings_error(&error.to_string()),

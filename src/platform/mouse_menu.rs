@@ -200,6 +200,28 @@ pub(super) fn handle_button(message: u32, point: POINT) -> bool {
             return false;
         }
         let target = target();
+        // A gesture begun on a verified widget owns its up event. If only its
+        // geometry lease expired, do not use that stale point as a new widget
+        // target. Open the global tray menu instead. Moved/hidden targets,
+        // drags off the widget and new clicks on an expired region stay inert.
+        if message == WM_RBUTTONUP
+            && target.is_none()
+            && let Some(started) = RIGHT_DOWN.get()
+            && TARGETS.with_borrow(|targets| {
+                targets.iter().any(|&(candidate, deadline)| {
+                    candidate == started && Instant::now() >= deadline && candidate.hit(point)
+                })
+            })
+        {
+            RIGHT_DOWN.set(None);
+            let _ = PostMessageW(
+                Some(started.owner),
+                super::SHOW_CONTEXT_MENU,
+                WPARAM(usize::MAX),
+                LPARAM(-1),
+            );
+            return true;
+        }
         let (consume, open) =
             RIGHT_DOWN.with(|down| right_click(down, message == WM_RBUTTONDOWN, target));
         if open && let Some(target) = target {

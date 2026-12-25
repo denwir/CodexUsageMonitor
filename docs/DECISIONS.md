@@ -391,3 +391,5 @@ M4 остаётся опциональным. Единственный канд�
 ### D05 — Минимальные зависимости для M1
 
 Кандидаты для типизированного чтения конфига — `serde` с derive и `toml`. Для времени, доменных типов и mock начать со стандартной библиотеки. `serde_json` и выбор реализации асинхронного stdio относятся к M2, `windows` с минимальными Win32 features — к M3. Версии и совместимость MSVC фиксируются после разрешения зависимостей через `Cargo.lock`. [serde](https://docs.rs/serde/latest/serde/) · [toml](https://docs.rs/toml/latest/toml/) · [windows-rs](https://github.com/microsoft/windows-rs)
+
+- While an explicit clear waits, preserve accepted events in the existing bounded queue and do not write samples before deletion. Persist only the empty marker, not queued samples. Keep stale hit targets fail-closed, for new clicks. An already captured press released over the same live target after expiry opens the global tray menu, not a widget menu at a stale coordinate. Retry release verification read-only only for the same draft, commit and workflow run; never delete existing releases automatically.

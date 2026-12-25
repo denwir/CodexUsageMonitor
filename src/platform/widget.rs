@@ -1834,9 +1834,31 @@ mod tests {
         assert!(handle_button(WM_RBUTTONUP, center));
         assert_posted();
 
+        // A press begun while valid still opens a menu, but at the tray
+        // anchor (never at a stale widget point) if its lease expires.
+        assert!(handle_button(WM_RBUTTONDOWN, center));
         overlay.geometry.as_mut().unwrap().0 = Instant::now() - MAX_AGE;
         assert!(overlay.anchor().is_none());
         overlay.update_menu_target();
+        assert!(handle_button(WM_RBUTTONUP, center));
+        let mut fallback = MSG::default();
+        // SAFETY: only the test's own thread message is read.
+        assert!(
+            unsafe {
+                PeekMessageW(
+                    &mut fallback,
+                    None,
+                    super::super::SHOW_CONTEXT_MENU,
+                    super::super::SHOW_CONTEXT_MENU,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool()
+        );
+        assert_eq!(
+            (fallback.wParam.0 as i32, fallback.lParam.0 as i32),
+            (-1, -1)
+        );
         assert!(!handle_button(WM_RBUTTONDOWN, center));
         assert!(!handle_button(WM_RBUTTONUP, center));
         assert!(!MouseMenu::has_target_at(HWND::default(), center));

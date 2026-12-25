@@ -785,3 +785,7 @@ Windows 11 Pro x64, 26H2, build 26300.9974, AMD Ryzen 7 5700X3D, 16 логиче
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` и `cargo build --release` были вызваны. Все четыре остановились на отсутствии команды `cargo`. В комплекте M0 также отсутствует `Cargo.toml`. Пробы протокола и оболочки выше выполнялись отдельно от Cargo.
 
 После подтверждения владельца M1 начинается с доступного stable Rust для `x86_64-pc-windows-msvc`, MSVC Build Tools и Windows SDK. Объём M1 — один бинарный crate Rust 2024, независимый домен, часы и mock provider, типизированная конфигурация, детерминированные тесты, `Cargo.lock` и четыре проверки Cargo. Для допуска живого провайдера остаётся повторить read при закрытом Desktop и сверить нормализованный результат с Codex UI. Решения и кандидаты в зависимости описаны в [DECISIONS.md](DECISIONS.md).
+
+## Audit follow-up: clear barrier and draft verification
+
+Synthetic worker tests cover queued observations/notification reservations during a locked clear and orderly restart before unlock. Run bash tests/verify-draft.sh for offline draft retry and refusal cases. Opening Tray Settings now starts asynchronous topology discovery immediately. Windows UI interactions remain manual acceptance scenarios.

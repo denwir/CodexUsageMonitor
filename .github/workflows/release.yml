@@ -100,10 +100,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          archive="CodexUsageMonitor-$GITHUB_REF_NAME-windows-x64.zip"
-          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$(git rev-parse HEAD)"
-          gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" --verify-tag --notes-file docs/RELEASE_NOTES.md --title "Codex Usage Monitor $GITHUB_REF_NAME" --draft
-          gh release download "$GITHUB_REF_NAME" --pattern "$archive" --pattern "$archive.sha256" --dir "$RUNNER_TEMP/verify-draft"
-          cmp "$archive" "$RUNNER_TEMP/verify-draft/$archive"
-          cmp "$archive.sha256" "$RUNNER_TEMP/verify-draft/$archive.sha256"
+        run: bash scripts/verify-draft.sh
