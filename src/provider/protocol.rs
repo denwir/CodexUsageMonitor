@@ -24,6 +24,19 @@ impl Account {
         self.email.is_some()
     }
 
+    pub(super) fn check_workspace(&self, limits: &Value) -> Result<(), ProviderError> {
+        let reported = limits
+            .get("accountId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        match (self.workspace.as_deref(), reported) {
+            (Some(expected), Some(actual)) if expected != actual => {
+                Err(ProviderError::AccountChanged)
+            }
+            _ => Ok(()), // Older CLIs may not supply one or both IDs.
+        }
+    }
+
     #[cfg(windows)]
     pub(super) fn history_scope(&self, limits: &Value, key: &[u8; 32]) -> Option<String> {
         let email = self.email.as_deref()?;
@@ -303,6 +316,22 @@ mod tests {
         assert_ne!(scope("first@example.invalid", "two", "two"), Some(first));
         assert_eq!(scope("first@example.invalid", "one", "two"), None);
         assert_eq!(scope("first@example.invalid", "", ""), None);
+    }
+    #[test]
+    fn rejects_only_explicit_account_mismatch() {
+        for (workspace, reported, expected) in [
+            (Some("A"), Some("B"), Err(ProviderError::AccountChanged)),
+            (Some("A"), Some("A"), Ok(())),
+            (None, Some("B"), Ok(())),
+            (Some("A"), None, Ok(())),
+            (Some("A"), Some(""), Ok(())),
+        ] {
+            let account = account(&json!({"account":{"type":"chatgpt"}, "workspaceRouting":{"chatgptAccountId":workspace}})).unwrap();
+            assert_eq!(
+                account.check_workspace(&json!({"accountId":reported})),
+                expected
+            );
+        }
     }
     use tokio::io::{BufReader, duplex, sink};
 

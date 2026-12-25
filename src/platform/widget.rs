@@ -224,6 +224,7 @@ impl Overlay {
         {
             self.layout_deadline
                 .get_or_insert(Instant::now() + LAYOUT_GRACE);
+            self.update_menu_target();
         } else {
             self.invalidate();
         }
@@ -313,12 +314,21 @@ impl Overlay {
             self.window.0,
             self.drawing
                 .zip(self.geometry.as_ref())
-                .map(|(drawing, (_, geometry))| Target {
-                    owner: self.owner,
-                    window: self.window.0,
-                    area: drawing.region,
-                    bar: geometry.bar,
-                    taskbar: geometry.taskbar,
+                .map(|(drawing, (started, geometry))| {
+                    let expires = *started + MAX_AGE;
+                    let deadline = self
+                        .layout_deadline
+                        .map_or(expires, |layout| layout.min(expires));
+                    (
+                        Target {
+                            owner: self.owner,
+                            window: self.window.0,
+                            area: drawing.region,
+                            bar: geometry.bar,
+                            taskbar: geometry.taskbar,
+                        },
+                        deadline,
+                    )
                 }),
         );
     }
@@ -1827,9 +1837,11 @@ mod tests {
         overlay.geometry.as_mut().unwrap().0 = Instant::now() - MAX_AGE;
         assert!(overlay.anchor().is_none());
         overlay.update_menu_target();
-        assert!(handle_button(WM_RBUTTONDOWN, center));
-        assert!(handle_button(WM_RBUTTONUP, center));
-        assert_posted();
+        assert!(!handle_button(WM_RBUTTONDOWN, center));
+        assert!(!handle_button(WM_RBUTTONUP, center));
+        assert!(!MouseMenu::has_target_at(HWND::default(), center));
+
+        overlay.geometry.as_mut().unwrap().0 = Instant::now();
 
         overlay.geometry.as_mut().unwrap().1.bar.left += 1;
         overlay.update_menu_target();

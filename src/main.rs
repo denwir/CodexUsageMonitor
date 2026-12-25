@@ -56,7 +56,7 @@ fn main() -> ExitCode {
         }
     };
     if let Some(issue) = issue {
-        eprintln!("Используются настройки по умолчанию ({issue:?}).");
+        eprintln!("Настройки недоступны ({issue:?}); история и уведомления временно выключены.");
     }
     if tray || default_gui {
         #[cfg(windows)]

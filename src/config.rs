@@ -676,7 +676,12 @@ impl Config {
         };
         match result {
             Ok(config) => (config, None),
-            Err(issue) => (Self::default(), Some(issue)),
+            Err(issue) => {
+                // Invalid preferences are not consent to start recording again.
+                let mut temporary = Self::default();
+                temporary.history.enabled = false;
+                (temporary, Some(issue))
+            }
         }
     }
 
@@ -766,7 +771,10 @@ mod recovery_tests {
             &b"[history]\nretention_days = 5\n"[..],
         ] {
             fs::write(&path, invalid).unwrap();
-            assert!(Config::load(&path).1.is_some());
+            let (temporary, issue) = Config::load(&path);
+            assert!(issue.is_some());
+            assert!(!temporary.history.enabled);
+            assert!(!temporary.general.notifications);
             let recovery = ConfigRecovery::prepare(&path).unwrap();
             assert_eq!(fs::read(&path).unwrap(), invalid);
             assert!(Config::default().stage(&path, &Config::default()).is_err());
@@ -787,6 +795,18 @@ mod recovery_tests {
         for (backup, invalid) in backups {
             assert_eq!(fs::read(backup).unwrap(), invalid);
         }
+    }
+
+    #[test]
+    fn only_a_genuinely_missing_file_gets_first_run_defaults() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        assert_eq!(Config::load(&path), (Config::default(), None));
+        fs::create_dir(&path).unwrap();
+        let (temporary, issue) = Config::load(&path);
+        assert_eq!(issue, Some(ConfigIssue::Unreadable));
+        assert!(!temporary.history.enabled);
+        assert!(!temporary.general.notifications);
     }
 
     #[test]

@@ -1,4 +1,7 @@
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    time::Instant,
+};
 
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -43,7 +46,7 @@ impl Target {
 }
 
 thread_local! {
-    static TARGETS: RefCell<Vec<Target>> = const { RefCell::new(Vec::new()) };
+    static TARGETS: RefCell<Vec<(Target, Instant)>> = const { RefCell::new(Vec::new()) };
     static RIGHT_DOWN: Cell<Option<Target>> = const { Cell::new(None) };
     static POPUP: Cell<Option<HWND>> = const { Cell::new(None) };
     static NATIVE_OWNER: Cell<Option<HWND>> = const { Cell::new(None) };
@@ -73,9 +76,9 @@ impl MouseMenu {
         Some(Self { hook })
     }
 
-    pub fn set_target(window: HWND, target: Option<Target>) {
+    pub fn set_target(window: HWND, target: Option<(Target, Instant)>) {
         TARGETS.with_borrow_mut(|targets| {
-            if let Some(index) = targets.iter().position(|old| old.window == window) {
+            if let Some(index) = targets.iter().position(|(old, _)| old.window == window) {
                 if let Some(target) = target {
                     targets[index] = target;
                 } else {
@@ -154,7 +157,12 @@ unsafe extern "system" fn mouse_event(code: i32, event: WPARAM, data: LPARAM) ->
 }
 
 fn target_at(point: POINT) -> Option<Target> {
-    TARGETS.with_borrow(|targets| targets.iter().copied().find(|target| target.hit(point)))
+    let now = Instant::now();
+    TARGETS.with_borrow(|targets| {
+        targets
+            .iter()
+            .find_map(|&(target, deadline)| (now < deadline && target.hit(point)).then_some(target))
+    })
 }
 
 pub(super) fn handle_button(message: u32, point: POINT) -> bool {

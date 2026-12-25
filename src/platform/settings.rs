@@ -276,6 +276,11 @@ pub(super) fn history_storage_status(
 ) -> &'static str {
     use crate::history::Status;
     match status {
+        Some(Status::ClearPending) => local(
+            locale,
+            "Очистка не удалась. Повторим автоматически.",
+            "Could not clear history. Will retry automatically.",
+        ),
         Some(Status::Cleared) => local(locale, "История очищена", "History cleared"),
         None | Some(Status::Unavailable) => local(
             locale,

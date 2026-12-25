@@ -157,7 +157,7 @@ pub fn detach_console() {
     }
 }
 
-fn offer_config_recovery(path: &Path, issue: ConfigIssue, locale: &Locale) {
+fn offer_config_recovery(path: &Path, issue: ConfigIssue, locale: &Locale) -> bool {
     let title = wide(local(
         locale,
         "Настройки Codex Usage",
@@ -179,14 +179,14 @@ fn offer_config_recovery(path: &Path, issue: ConfigIssue, locale: &Locale) {
                 "{}\n\n{}",
                 local(
                     locale,
-                    "Не удалось прочитать или безопасно заменить настройки. Файл не изменён. Приложение запустится с настройками по умолчанию. Проверьте файл и перезапустите приложение.",
-                    "Settings could not be read or safely replaced. The file was not changed. The app will start with defaults. Check the file and restart the app.",
+                    "Не удалось прочитать или безопасно заменить настройки. Файл не изменён. История и уведомления временно выключены. Проверьте файл и перезапустите приложение.",
+                    "Settings could not be read or safely replaced. The file was not changed. History and notifications are temporarily disabled. Check the file and restart the app.",
                 ),
                 path.display()
             ),
             MB_OK | MB_ICONWARNING,
         );
-        return;
+        return false;
     };
     let answer = show(
         &format!(
@@ -199,16 +199,18 @@ fn offer_config_recovery(path: &Path, issue: ConfigIssue, locale: &Locale) {
             path.display(),
             local(
                 locale,
-                "Создать резервную копию рядом и сбросить настройки? Если выбрать «Нет», файл останется без изменений, а приложение запустится с настройками по умолчанию.",
-                "Back up the file next to the original and reset settings? Choose No to keep the file unchanged and start with defaults.",
+                "Создать резервную копию рядом и сбросить настройки? Если выбрать «Нет», файл останется без изменений, а история и уведомления будут временно выключены.",
+                "Back up the file next to the original and reset settings? Choose No to keep the file unchanged with history and notifications temporarily disabled.",
             )
         ),
         MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
     );
     if answer != IDYES {
-        return;
+        return false;
     }
-    match recovery.backup_and_reset() {
+    let reset = recovery.backup_and_reset();
+    let restored = reset.is_ok();
+    match reset {
         Ok(backup) => show(
             &format!(
                 "{}\n\n{}",
@@ -226,18 +228,19 @@ fn offer_config_recovery(path: &Path, issue: ConfigIssue, locale: &Locale) {
                 "{}\n\n{}",
                 local(
                     locale,
-                    "Не удалось сбросить настройки. Приложение запустится с настройками по умолчанию.",
-                    "Could not reset settings. The app will start with defaults.",
+                    "Не удалось сбросить настройки. История и уведомления временно выключены.",
+                    "Could not reset settings. History and notifications are temporarily disabled.",
                 ),
                 error
             ),
             MB_OK | MB_ICONERROR,
         ),
     };
+    restored
 }
 
 pub fn run_tray(
-    config: Config,
+    mut config: Config,
     config_path: Option<PathBuf>,
     config_issue: Option<ConfigIssue>,
     portable: bool,
@@ -262,8 +265,10 @@ pub fn run_tray(
             return Err(Error::new(E_FAIL, "Notification window is still starting"));
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        if let (Some(path), Some(issue)) = (config_path.as_deref(), config_issue) {
-            offer_config_recovery(path, issue, &config.ui.locale);
+        if let (Some(path), Some(issue)) = (config_path.as_deref(), config_issue)
+            && offer_config_recovery(path, issue, &config.ui.locale)
+        {
+            config = Config::load(path).0;
         }
         RoInitialize(RO_INIT_SINGLETHREADED)?;
         let _apartment = Apartment;
@@ -1271,6 +1276,20 @@ impl App {
     }
 
     fn configure_widget(&mut self) {
+        // Tray has no overlay. Keep monitor discovery only while Settings consumes it.
+        if self.config.ui.mode == Mode::Tray && self.dialog.is_none() {
+            // SAFETY: this timer belongs to the message-loop window.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), WIDGET_TIMER);
+            }
+            self.monitors = None;
+            if self.hover.is_open() {
+                self.hide();
+            }
+            self.popup_anchor = None;
+            self.hover = Hover::Idle;
+            return;
+        }
         if self.monitors.is_none() {
             self.monitors = Manager::new(self.hwnd);
         }
@@ -1416,6 +1435,9 @@ impl App {
                 }
                 dialog.set_history_message(self.history_settings_label());
                 self.dialog = Some(dialog);
+                if self.config.ui.mode == Mode::Tray {
+                    self.configure_widget();
+                }
             }
             Err(error) => self.settings_error(&error.to_string()),
         }
@@ -1622,6 +1644,9 @@ impl App {
         {
             self.settings_placement.remember(placement);
         }
+        if self.config.ui.mode == Mode::Tray {
+            self.configure_widget();
+        }
     }
 
     fn settings_close_action(&mut self, action: usize, section: usize) {
@@ -1736,6 +1761,9 @@ impl App {
     }
 
     fn history_label(&self) -> Option<&'static str> {
+        if self.history.as_ref().map(History::status) == Some(history::Status::ClearPending) {
+            return Some(local(&self.locale, "Ожидает очистки", "Clear pending"));
+        }
         if !self.config.history.enabled {
             return Some(local(&self.locale, "История выключена", "History disabled"));
         }

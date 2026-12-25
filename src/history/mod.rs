@@ -27,6 +27,7 @@ pub(crate) enum Status {
     Saving,
     Ready,
     Unavailable,
+    ClearPending,
     Cleared,
 }
 
@@ -135,6 +136,16 @@ impl History {
         notifications: bool,
         notify: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_inner(path, config, notifications, RETRY, notify)
+    }
+
+    fn start_inner(
+        path: Option<PathBuf>,
+        config: HistoryConfig,
+        notifications: bool,
+        retry_interval: Duration,
+        notify: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
         let (events, incoming) = mpsc::sync_channel(16);
         let (control, settings) = watch::channel(Control {
             config,
@@ -167,6 +178,7 @@ impl History {
                     settings,
                     (publish, analyze, deliver),
                     &key,
+                    retry_interval,
                     notify,
                 )
             })?;
@@ -246,13 +258,16 @@ fn run(
         SyncSender<Delivery>,
     ),
     key: &OnceLock<[u8; 32]>,
+    retry_interval: Duration,
     notify: impl Fn(),
 ) {
     let (status, analysis, deliver) = outputs;
     let mut store = None;
     let mut cleared = 0;
     let mut last_attempt = None::<Instant>;
-    let mut last_prune = None::<Instant>;
+    let mut clear_attempt = None::<(u64, Instant)>;
+    let mut usage_prune = None::<(u8, Instant)>;
+    let mut notice_prune = None::<Instant>;
     let mut previous: Option<Seen> = None;
     let mut interrupted = false;
     let mut event = Event::Wake;
@@ -260,11 +275,20 @@ fn run(
         let control = *settings.borrow();
         let clear = cleared != control.clear;
         let now = Instant::now();
-        let retry = last_attempt.is_none_or(|attempt| now.duration_since(attempt) >= RETRY);
+        let retry =
+            last_attempt.is_none_or(|attempt| now.duration_since(attempt) >= retry_interval);
         let mut analysis_changed = false;
         let mut delivery_ready = false;
         let next = if control.config.enabled || control.notifications || clear {
             let result = (|| -> Result<(), ()> {
+                if clear {
+                    if clear_attempt.is_some_and(|(request, at)| {
+                        request == control.clear && now.duration_since(at) < retry_interval
+                    }) {
+                        return Err(());
+                    }
+                    clear_attempt = Some((control.clear, now));
+                }
                 let path = path.ok_or(())?;
                 if store.is_none() && (retry || clear) {
                     last_attempt = Some(now);
@@ -277,25 +301,36 @@ fn run(
                     store = Some(Store::open(path).map_err(|_| ())?);
                 }
                 let db = store.as_mut().ok_or(())?;
+                if clear {
+                    // Acknowledge only the committed DELETE, independent of later maintenance.
+                    db.clear().map_err(|_| ())?;
+                    cleared = control.clear;
+                    clear_attempt = None;
+                    previous = None;
+                }
                 if (control.config.enabled || control.notifications) && key.get().is_none() {
                     let scope_key =
                         sqlite::load_key(&path.with_extension("key")).map_err(|_| ())?;
                     let _ = key.set(scope_key);
                 }
-                if clear {
-                    db.clear().map_err(|_| ())?;
-                    previous = None;
+                let days = control.config.retention_days;
+                if control.config.enabled
+                    && usage_prune.is_none_or(|(last_days, at)| {
+                        days < last_days || now.duration_since(at) >= DAY
+                    })
+                {
+                    db.prune(SystemTime::now(), days).map_err(|_| ())?;
+                    usage_prune = Some((days, now));
+                } else if control.config.enabled
+                    && let Some((last_days, _)) = &mut usage_prune
+                {
+                    *last_days = days;
                 }
-                if last_prune.is_none_or(|pruned| now.duration_since(pruned) >= DAY) {
-                    let utc = SystemTime::now();
-                    if control.config.enabled {
-                        db.prune(utc, control.config.retention_days)
-                            .map_err(|_| ())?;
-                    }
-                    if control.notifications {
-                        db.prune_notifications(utc).map_err(|_| ())?;
-                    }
-                    last_prune = Some(now);
+                if control.notifications
+                    && notice_prune.is_none_or(|at| now.duration_since(at) >= DAY)
+                {
+                    db.prune_notifications(SystemTime::now()).map_err(|_| ())?;
+                    notice_prune = Some(now);
                 }
                 if control.notifications
                     && let Event::Reserve(ref delivery) = event
@@ -378,7 +413,11 @@ fn run(
                 Err(()) => {
                     store = None;
                     interrupted = true;
-                    Status::Unavailable
+                    if control.clear != cleared {
+                        Status::ClearPending
+                    } else {
+                        Status::Unavailable
+                    }
                 }
             }
         } else {
@@ -387,7 +426,7 @@ fn run(
         };
         if matches!(
             next,
-            Status::Cleared | Status::Disabled | Status::Unavailable
+            Status::Cleared | Status::Disabled | Status::Unavailable | Status::ClearPending
         ) && analysis.borrow().is_some()
         {
             analysis.send_replace(None);
@@ -407,14 +446,13 @@ fn run(
         if status_changed || analysis_changed || delivery_ready {
             notify();
         }
-        cleared = control.clear;
         event = if control.stop {
             match incoming.try_recv() {
                 Ok(event) => event,
                 Err(_) => break,
             }
         } else {
-            match incoming.recv_timeout(RETRY) {
+            match incoming.recv_timeout(retry_interval) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => Event::Wake,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -540,18 +578,112 @@ mod tests {
                 .unwrap()
         };
         let (notify, updates) = mpsc::channel();
-        let history = History::start(Some(path.clone()), config, false, move || {
-            let _ = notify.send(());
-        })
+        let history = History::start_inner(
+            Some(path.clone()),
+            config,
+            false,
+            Duration::from_millis(150),
+            move || {
+                let _ = notify.send(());
+            },
+        )
         .unwrap();
         assert!(history.capture.generation().is_none());
         assert_eq!(count(), 1);
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
         history.clear();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(history.status() == Status::ClearPending);
+        assert_eq!(count(), 1);
+        lock.execute_batch("ROLLBACK").unwrap();
+        // No second user command or provider event; the worker retries by itself.
         updates.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(history.status() == Status::Cleared);
         assert!(history.capture.generation().is_none());
         drop(history);
         assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn committed_clear_is_not_replayed_after_a_key_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        drop(Store::open(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let seed = || {
+            db.execute_batch("INSERT INTO usage_samples(recorded_at,scope_id,window_type,window_minutes,remaining_percent,reset_at) VALUES(unixepoch(),'scope','5H',300,50,unixepoch()+3600)").unwrap()
+        };
+        let count = || {
+            db.query_row("SELECT count(*) FROM usage_samples", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        seed();
+        std::fs::write(path.with_extension("key"), b"invalid").unwrap();
+        let (notify, updates) = mpsc::channel();
+        let history = History::start_inner(
+            Some(path.clone()),
+            HistoryConfig::default(),
+            false,
+            Duration::from_millis(100),
+            move || {
+                let _ = notify.send(());
+            },
+        )
+        .unwrap();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(history.status() == Status::Unavailable);
+        history.clear();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count() != 0 {
+            assert!(Instant::now() < deadline, "key failure blocked deletion");
+            thread::sleep(Duration::from_millis(10));
+        }
+        seed();
+        std::fs::write(path.with_extension("key"), [0; 32]).unwrap();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(history.status() == Status::Ready);
+        assert_eq!(count(), 1);
+    }
+
+    #[test]
+    fn reducing_retention_prunes_without_waiting_a_day() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        drop(Store::open(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("INSERT INTO usage_samples(recorded_at,scope_id,window_type,window_minutes,remaining_percent,reset_at) VALUES(unixepoch()-864000,'scope','5H',300,50,unixepoch())").unwrap();
+        let count = || {
+            db.query_row("SELECT count(*) FROM usage_samples", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let (notify, updates) = mpsc::channel();
+        let config = HistoryConfig::default();
+        let history = History::start(Some(path), config, false, move || {
+            let _ = notify.send(());
+        })
+        .unwrap();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(count(), 1);
+        history.configure(
+            HistoryConfig {
+                retention_days: 7,
+                ..config
+            },
+            false,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "retention change was not applied"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
