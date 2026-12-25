@@ -1,6 +1,10 @@
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use std::{env, ffi::OsStr};
 
@@ -74,6 +78,11 @@ pub struct ProviderUpdate {
     pub plan: Option<&'static str>,
     pub confirmed_at: Option<std::time::Instant>,
     pub notification_scope: Option<String>,
+    /// Authoritative account changes survive watch-channel coalescing. A transient
+    /// absence of corroborating fields does not advance this generation.
+    pub subscription_revocation: u64,
+    pub subscription_scope: Option<crate::subscription::Scope>,
+    pub subscription_checked_at: Option<std::time::SystemTime>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,7 +91,14 @@ pub enum Refresh {
     Scheduled,
 }
 
+struct MetadataSinks {
+    subscription: Arc<AtomicBool>,
+    #[cfg(windows)]
+    history: Option<Capture>,
+}
+
 pub struct Worker {
+    subscription: Arc<AtomicBool>,
     pub updates: watch::Receiver<ProviderUpdate>,
     refresh: mpsc::Sender<Refresh>,
     stop: oneshot::Sender<()>,
@@ -94,8 +110,11 @@ impl Worker {
         Self::start_inner(
             config,
             clock,
-            #[cfg(windows)]
-            None,
+            MetadataSinks {
+                subscription: Arc::default(),
+                #[cfg(windows)]
+                history: None,
+            },
         )
     }
 
@@ -104,14 +123,22 @@ impl Worker {
         config: ProviderConfig,
         clock: impl Clock + Send + Sync + 'static,
         history: Option<Capture>,
+        subscription: Arc<AtomicBool>,
     ) -> Self {
-        Self::start_inner(config, clock, history)
+        Self::start_inner(
+            config,
+            clock,
+            MetadataSinks {
+                history,
+                subscription,
+            },
+        )
     }
 
     fn start_inner(
         config: ProviderConfig,
         clock: impl Clock + Send + Sync + 'static,
-        #[cfg(windows)] history: Option<Capture>,
+        sinks: MetadataSinks,
     ) -> Self {
         let interval = Duration::from_secs(config.refresh_seconds);
         let deadline = Duration::from_secs(config.request_timeout_seconds);
@@ -132,8 +159,7 @@ impl Worker {
                 ]);
                 Session::spawn(command)
             },
-            #[cfg(windows)]
-            history,
+            sinks,
         )
     }
 
@@ -142,11 +168,12 @@ impl Worker {
         deadline: Duration,
         clock: impl Clock + Send + Sync + 'static,
         connect: impl FnMut() -> Result<Session, ProviderError> + Send + 'static,
-        #[cfg(windows)] history: Option<Capture>,
+        sinks: MetadataSinks,
     ) -> Self {
         let (refresh, requests) = mpsc::channel(1);
         let (stop, stopped) = oneshot::channel();
         let (publish, updates) = watch::channel(ProviderUpdate::default());
+        let subscription = Arc::clone(&sinks.subscription);
         let worker = WorkerLoop {
             interval,
             deadline,
@@ -155,16 +182,21 @@ impl Worker {
             requests,
             stopped,
             publish,
-            #[cfg(windows)]
-            history,
+            sinks,
         };
         let task = tokio::spawn(worker.run());
         Self {
+            subscription,
             updates,
             refresh,
             stop,
             task,
         }
+    }
+
+    /// Enables scope derivation for subsequent existing polls; does not launch a new request.
+    pub fn set_subscription_enabled(&self, enabled: bool) {
+        self.subscription.store(enabled, Ordering::Relaxed);
     }
 
     pub fn request_refresh(&self, request: Refresh) {
@@ -248,8 +280,7 @@ struct WorkerLoop<C, F> {
     requests: mpsc::Receiver<Refresh>,
     stopped: oneshot::Receiver<()>,
     publish: watch::Sender<ProviderUpdate>,
-    #[cfg(windows)]
-    history: Option<Capture>,
+    sinks: MetadataSinks,
 }
 
 impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
@@ -272,8 +303,7 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
                 _ = &mut self.stopped => break,
                 result = timeout(self.deadline, Self::poll(
                     &mut self.connect, &self.clock, &self.publish, &mut session, &mut account_key, &mut update,
-                    #[cfg(windows)]
-                    self.history.as_ref(),
+                    &self.sinks,
                 )) => {
                     result.unwrap_or(Err(ProviderError::Timeout))
                 },
@@ -282,7 +312,7 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
             let _ = self.requests.try_recv();
             if let Err(error) = result {
                 #[cfg(windows)]
-                if let Some(history) = &self.history {
+                if let Some(history) = &self.sinks.history {
                     history.interrupt();
                 }
                 if error.invalidate_account() {
@@ -323,10 +353,11 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
                     } => match message {
                         Ok(message) if protocol::account_changed(&message) => {
                             #[cfg(windows)]
-                            if let Some(history) = &self.history {
+                            if let Some(history) = &self.sinks.history {
                                 history.interrupt();
                             }
                             account_key = None;
+                            update.revoke_subscription();
                             update.clear_account();
                             continue 'work;
                         },
@@ -339,7 +370,7 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
                         },
                         Err(error) => {
                             #[cfg(windows)]
-                            if let Some(history) = &self.history {
+                            if let Some(history) = &self.sinks.history {
                                 history.interrupt();
                             }
                             if !account_key.as_ref().is_some_and(Account::identifiable) {
@@ -384,8 +415,10 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
         session: &mut Option<Session>,
         account_key: &mut Option<Account>,
         update: &mut ProviderUpdate,
-        #[cfg(windows)] history: Option<&Capture>,
+        sinks: &MetadataSinks,
     ) -> Result<(), ProviderError> {
+        #[cfg(windows)]
+        let history = sinks.history.as_ref();
         #[cfg(windows)]
         let capture = history.and_then(|history| Some((history, history.generation()?)));
         let new_session = session.is_none();
@@ -401,6 +434,12 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
             .request("account/read", Some(json!({"refreshToken": false})))
             .await?;
         let account = protocol::account(&result)?;
+        if account_key
+            .as_ref()
+            .is_some_and(|previous| account.confirms_change(previous))
+        {
+            update.revoke_subscription();
+        }
         if !account.can_retain(account_key.as_ref()) {
             update.clear_account();
             publish.send_replace(update.clone());
@@ -430,6 +469,13 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
                 history.interrupt();
             }
         }
+        if sinks.subscription.load(Ordering::Relaxed) {
+            update.subscription_scope = account.subscription_scope(&limits);
+            update.subscription_checked_at = Some(observed.utc);
+        } else {
+            update.subscription_scope = None;
+            update.subscription_checked_at = None;
+        }
         update.confirmed_at = Some(observed.monotonic);
         update.state.refreshed(snapshot, observed.monotonic);
         Ok(())
@@ -437,6 +483,14 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
 }
 
 fn fail(update: &mut ProviderUpdate, error: ProviderError) {
+    if matches!(
+        error,
+        ProviderError::Unauthorized
+            | ProviderError::UnsupportedAccount
+            | ProviderError::AccountChanged
+    ) {
+        update.revoke_subscription();
+    }
     if error.invalidate_account() {
         update.clear_account();
     }
@@ -445,10 +499,16 @@ fn fail(update: &mut ProviderUpdate, error: ProviderError) {
 }
 
 impl ProviderUpdate {
+    fn revoke_subscription(&mut self) {
+        self.subscription_revocation = self.subscription_revocation.wrapping_add(1);
+    }
+
     fn clear_account(&mut self) {
         self.state.clear_reading();
         self.confirmed_at = None;
         self.notification_scope = None;
+        self.subscription_scope = None;
+        self.subscription_checked_at = None;
         self.plan = None;
         self.account_epoch = self.account_epoch.wrapping_add(1);
     }
@@ -573,7 +633,10 @@ mod windows_tests {
                 utc: UNIX_EPOCH,
             }),
             connect,
-            None,
+            MetadataSinks {
+                subscription: Arc::default(),
+                history: None,
+            },
         )
     }
 
@@ -619,7 +682,10 @@ mod windows_tests {
                     utc: UNIX_EPOCH + Duration::from_secs(4_102_444_800),
                 }),
                 move || fixture("history", Some(&fixture_trace)),
-                Some(history.capture.clone()),
+                MetadataSinks {
+                    subscription: Arc::default(),
+                    history: Some(history.capture.clone()),
+                },
             );
             status(&mut worker, Connection::Online).await;
             worker.shutdown().await.unwrap();
@@ -810,7 +876,10 @@ mod windows_tests {
                 utc: UNIX_EPOCH,
             }),
             || fixture("hang", None),
-            None,
+            MetadataSinks {
+                subscription: Arc::default(),
+                history: None,
+            },
         );
         let offline = status(&mut worker, Connection::Offline).await;
         assert_eq!(offline.error, Some(ProviderError::Timeout));

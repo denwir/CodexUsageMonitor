@@ -29,16 +29,18 @@ pub(super) enum Section {
     Notifications = 6,
     Connection = 7,
     About = 8,
+    Subscription = 9,
 }
 
 impl Section {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::General,
         Self::Appearance,
         Self::Dashboard,
         Self::Monitors,
         Self::Notifications,
         Self::Connection,
+        Self::Subscription,
         Self::About,
     ];
 
@@ -50,6 +52,7 @@ impl Section {
             Self::Monitors => ("Мониторы", "Monitors"),
             Self::Notifications => ("Уведомления", "Notifications"),
             Self::Connection => ("Подключение", "Connection"),
+            Self::Subscription => ("Подписка", "Subscription"),
             Self::About => ("О программе", "About"),
         };
         local(locale, ru, en)
@@ -63,6 +66,7 @@ impl Section {
             Self::Monitors => "\u{e7f4}",
             Self::Notifications => "\u{e7e7}",
             Self::Connection => "\u{e701}",
+            Self::Subscription => "\u{e8c7}",
             Self::About => "\u{e946}",
         }
     }
@@ -244,6 +248,25 @@ pub(super) fn fields(section: Section, config: &Config, locale: &Locale) -> Vec<
                 STYLE_FALLBACK,
                 t("Переходить к Minimal", "Allow fallback to Minimal"),
                 ui.widget.allow_style_fallback,
+            ),
+        ],
+        Section::Subscription => vec![
+            check(
+                SUB_ENABLED,
+                t(
+                    "Включить мониторинг подписки",
+                    "Enable subscription monitor",
+                ),
+                config.subscription.enabled,
+            ),
+            edit(
+                SUB_DATE,
+                t(
+                    "Конец периода (ГГГГ-ММ-ДД, 00:00 UTC)",
+                    "Period end (YYYY-MM-DD, 00:00 UTC)",
+                ),
+                wide(""),
+                false,
             ),
         ],
         Section::Dashboard => vec![

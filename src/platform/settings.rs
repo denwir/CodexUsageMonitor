@@ -101,6 +101,10 @@ const STALE: usize = 2144;
 const EXPIRY: usize = 2145;
 const TIMEOUT: usize = 2146;
 const HISTORY_DEPENDENCY: usize = 2147;
+const SUB_ENABLED: usize = 2148;
+const SUB_DATE: usize = 2149;
+const SUB_STATUS: usize = 2150;
+const SUB_SUMMARY: usize = 2151;
 const NAV: usize = 2200;
 
 const FORM_WIDTH: i32 = 340;
@@ -339,6 +343,62 @@ impl Dialog {
         }
     }
 
+    /// Update the binding atomically from the UI thread; never retain an old account's date.
+    pub fn bind_subscription(&self, date: &str, editable: bool, locale: &Locale) {
+        let message = if editable {
+            local(
+                locale,
+                "Дата указывается вручную. Очистите поле, чтобы удалить её. При отключении приложение попытается удалить сохранённую дату.",
+                "Manual date. Clear the field to remove it. Turning off monitoring requests deletion of the saved date.",
+            )
+        } else {
+            local(
+                locale,
+                "Чтобы задать дату, включите мониторинг, нажмите «Применить» и подключите платный аккаунт ChatGPT.",
+                "To enter a date, enable monitoring, click Apply, and connect a paid ChatGPT account.",
+            )
+        };
+        // SAFETY: Both controls and strings live through the synchronous calls.
+        unsafe {
+            if let Ok(edit) = GetDlgItem(Some(self.appearance.form), SUB_DATE as i32) {
+                let _ = SetWindowTextW(edit, PCWSTR(wide(date).as_ptr()));
+                self.appearance.subscription_editable.set(editable);
+                self.appearance.sync_subscription_draft();
+            }
+        }
+        self.subscription_message(message);
+    }
+
+    pub fn subscription_message(&self, message: &str) {
+        // SAFETY: Status text is copied synchronously by the form's static control.
+        unsafe {
+            if let Ok(label) = GetDlgItem(Some(self.appearance.form), SUB_STATUS as i32) {
+                let _ = SetWindowTextW(label, PCWSTR(wide(message).as_ptr()));
+            }
+        }
+    }
+
+    pub fn subscription_summary(&self, text: &str) {
+        // SAFETY: SetWindowText copies the text into this form's read-only summary.
+        unsafe {
+            if let Ok(label) = GetDlgItem(Some(self.appearance.form), SUB_SUMMARY as i32) {
+                let _ = SetWindowTextW(label, PCWSTR(wide(text).as_ptr()));
+            }
+        }
+    }
+
+    pub fn manual_date(&self) -> String {
+        // SAFETY: The edit is owned by this form; the fixed buffer bounds all reads.
+        unsafe {
+            let Ok(edit) = GetDlgItem(Some(self.appearance.form), SUB_DATE as i32) else {
+                return String::new();
+            };
+            let mut buf = [0u16; 32];
+            let n = GetWindowTextW(edit, &mut buf).max(0) as usize;
+            String::from_utf16_lossy(&buf[..n])
+        }
+    }
+
     pub fn update_monitors(&self, monitors: Option<Vec<super::monitor_manager::MonitorInfo>>) {
         self.appearance.monitor_editor.borrow_mut().update(monitors);
     }
@@ -366,6 +426,9 @@ impl Dialog {
             if let Ok(hwnd) = unsafe { GetDlgItem(Some(self.appearance.form), field.id as i32) } {
                 field.value.write(hwnd);
             }
+        }
+        if section == Section::Subscription {
+            self.appearance.sync_subscription_draft();
         }
         if section == Section::General {
             self.appearance.sync_history_draft();
@@ -484,7 +547,7 @@ impl Dialog {
             let form = form_window(viewport)?;
             let controls = RefCell::new(Vec::new());
             let page = Cell::new(None);
-            let heights = Cell::new([[0; 2]; 9]);
+            let heights = Cell::new([[0; 2]; 10]);
             let control = |class, text: &[u16], id, style: WINDOW_STYLE, bounds: [i32; 4], kind| {
                 let handle = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
@@ -645,6 +708,25 @@ impl Dialog {
                             Kind::Hint,
                         )?;
                         y += 58;
+                    }
+                    Section::Subscription => {
+                        control(
+                            w!("STATIC"),
+                            &[0],
+                            SUB_STATUS,
+                            WINDOW_STYLE(SS_NOPREFIX.0),
+                            [x, y + 8, FIELD_WIDTH, 98],
+                            Kind::Hint,
+                        )?;
+                        control(
+                            w!("STATIC"),
+                            &[0],
+                            SUB_SUMMARY,
+                            WINDOW_STYLE(SS_NOPREFIX.0),
+                            [x, y + 100, FIELD_WIDTH, 132],
+                            Kind::Body,
+                        )?;
+                        y += 240;
                     }
                     Section::Monitors => {
                         use monitor_editor as m;
@@ -896,6 +978,7 @@ impl Dialog {
             let choice = |id| Ok(SendMessageW(item(id)?, CB_GETCURSEL, None, None).0);
             let checked = |id| Ok(SendMessageW(item(id)?, BM_GETCHECK, None, None).0 == 1);
             let mut next = current.clone();
+            next.subscription.enabled = checked(SUB_ENABLED)?;
             next.ui.monitors = self.appearance.monitor_editor.borrow().read();
             next.ui.appearance.color_scheme = *ColorScheme::ALL
                 .get(choice(SCHEME)? as usize)
@@ -1016,6 +1099,56 @@ unsafe extern "system" fn dialog_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_form_is_opt_in_and_clears_the_previous_accounts_date() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        let config = Config::default();
+        let tokens = Tokens::load().unwrap();
+        // SAFETY: These synthetic settings and hidden windows are local to the test thread.
+        unsafe {
+            let owner = Window(
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+            let dialog = Dialog::create(
+                owner.0,
+                &config,
+                None,
+                WindowState::default(),
+                &tokens,
+                tokens.themes.light,
+                false,
+            )
+            .unwrap();
+            let form = dialog.appearance.form;
+            let check = GetDlgItem(Some(form), SUB_ENABLED as i32).unwrap();
+            let edit = GetDlgItem(Some(form), SUB_DATE as i32).unwrap();
+            assert!(!dialog.read(&config).unwrap().subscription.enabled);
+            assert!(!IsWindowEnabled(edit).as_bool());
+            SendMessageW(check, BM_SETCHECK, Some(WPARAM(1)), None);
+            dialog.bind_subscription("2030-04-15", true, &Locale::English);
+            assert!(dialog.read(&config).unwrap().subscription.enabled);
+            assert_eq!(dialog.manual_date(), "2030-04-15");
+            assert!(IsWindowEnabled(edit).as_bool());
+            dialog.bind_subscription("", false, &Locale::English);
+            assert!(dialog.manual_date().is_empty());
+            assert!(!IsWindowEnabled(edit).as_bool());
+        }
+    }
 
     #[test]
     fn history_draft_disables_analytics_without_changing_preferences_or_blocking_clear() {

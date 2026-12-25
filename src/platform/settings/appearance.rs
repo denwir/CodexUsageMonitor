@@ -28,8 +28,8 @@ use crate::{
 
 use super::super::{colorref, menu::native::resolve_font, widget::Object};
 use super::{
-    CHARTS, FOOTER, FORECAST, FORM_WIDTH, HISTORY, HISTORY_DEPENDENCY, NAV, PACE, SAVE, Section,
-    fit_window, history_dependency_text, wide,
+    CHARTS, FOOTER, FORECAST, FORM_WIDTH, HISTORY, HISTORY_DEPENDENCY, NAV, PACE, SAVE, SUB_DATE,
+    SUB_ENABLED, Section, fit_window, history_dependency_text, wide,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,7 +56,7 @@ pub(super) struct Control {
 pub(super) struct Pages {
     pub selected: Section,
     pub locale: Locale,
-    pub heights: [[i32; 2]; 9],
+    pub heights: [[i32; 2]; 10],
     pub monitors: super::monitor_editor::Editor,
 }
 
@@ -67,7 +67,8 @@ pub(super) struct Appearance {
     locale: Locale,
     fonts: RefCell<[Object; 5]>,
     section: Cell<Section>,
-    heights: [[i32; 2]; 9],
+    pub(super) subscription_editable: Cell<bool>,
+    heights: [[i32; 2]; 10],
     pub(super) monitor_editor: RefCell<super::monitor_editor::Editor>,
     metrics: crate::ui::Settings,
     viewport_bounds: Cell<Option<RECT>>,
@@ -102,6 +103,7 @@ impl Appearance {
             viewport: windows[0],
             form: windows[1],
             section: Cell::new(pages.selected),
+            subscription_editable: Cell::new(false),
             heights: pages.heights,
             monitor_editor: RefCell::new(pages.monitors),
             metrics: tokens.settings,
@@ -133,7 +135,22 @@ impl Appearance {
         self.caption(hwnd);
         self.apply_fonts(&self.fonts.borrow());
         self.sync_history_draft();
+        self.sync_subscription_draft();
         self.select(hwnd, self.section.get())
+    }
+
+    pub(super) fn sync_subscription_draft(&self) {
+        // SAFETY: Both controls are children owned by this UI thread.
+        unsafe {
+            if let (Ok(check), Ok(edit)) = (
+                GetDlgItem(Some(self.form), SUB_ENABLED as i32),
+                GetDlgItem(Some(self.form), SUB_DATE as i32),
+            ) {
+                let enabled = self.subscription_editable.get()
+                    && SendMessageW(check, BM_GETCHECK, None, None).0 == 1;
+                let _ = EnableWindow(edit, enabled);
+            }
+        }
     }
 
     pub(super) fn sync_history_draft(&self) {
@@ -906,7 +923,9 @@ pub(super) unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     }
                     Some(LRESULT(1))
                 }
-                WM_COMMAND if (NAV..=NAV + Section::About.index()).contains(&(wp.0 & 0xffff)) => {
+                WM_COMMAND
+                    if (NAV..=NAV + Section::Subscription.index()).contains(&(wp.0 & 0xffff)) =>
+                {
                     let section = Section::from_index((wp.0 & 0xffff) - NAV)?;
                     let _ = state.select(hwnd, section);
                     Some(LRESULT(0))
@@ -931,6 +950,9 @@ pub(super) unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 WM_COMMAND if hwnd == state.form => {
                     let code = (wp.0 >> 16) as u32;
                     let id = wp.0 & 0xffff;
+                    if id == SUB_ENABLED && code == BN_CLICKED {
+                        state.sync_subscription_draft();
+                    }
                     if id == HISTORY && code == BN_CLICKED {
                         state.sync_history_draft();
                     }
