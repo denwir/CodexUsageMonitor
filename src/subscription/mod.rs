@@ -122,6 +122,7 @@ enum Job {
         edit: Option<Option<EndDate>>,
     },
     Purge,
+    CancelPending,
     RetryErase,
 }
 #[derive(Clone, Copy)]
@@ -190,8 +191,11 @@ impl Service {
                             Err(_) => break,
                         }
                     };
-                    if matches!(job, Job::Purge) {
+                    if matches!(job, Job::CancelPending) {
+                        // Authority was lost without an authoritative logout.
+                        // Cancel the delayed write, not the outstanding erase.
                         retry_sync = None;
+                        continue;
                     }
                     let must_erase = matches!(job, Job::Purge | Job::RetryErase) || barrier;
                     let erased = if must_erase {
@@ -209,14 +213,28 @@ impl Service {
                     if failure.swap(barrier, Ordering::Relaxed) != barrier {
                         notify();
                     }
-                    let resumed = if matches!(job, Job::RetryErase) && !barrier {
-                        retry_sync.take()
-                    } else {
-                        None
+                    let sync = match job {
+                        Job::Sync { key, checked, edit } => {
+                            // Refresh the timestamp without dropping an accepted
+                            // edit. Only carry it within the exact authority key.
+                            let prior = match retry_sync.take() {
+                                Some(Job::Sync { key: old, edit, .. }) if old == key => edit,
+                                _ => None,
+                            };
+                            Some(Job::Sync {
+                                key,
+                                checked,
+                                edit: edit.or(prior),
+                            })
+                        }
+                        Job::RetryErase => retry_sync.take(),
+                        Job::Purge | Job::CancelPending => None,
                     };
-                    let job = resumed.unwrap_or(job);
-                    if let Job::Sync { key, checked, edit } = job {
-                        retry_sync = if barrier { Some(job) } else { None };
+                    retry_sync = if barrier { sync } else { None };
+                    if let Some(Job::Sync { key, checked, edit }) = sync {
+                        if barrier && matches!(job, Job::RetryErase) {
+                            continue; // already reported; keep the parked write
+                        }
                         let date = erased
                             .and_then(|()| cache::apply(&path, &key.scope, key.plan, checked, edit))
                             .map_err(|_| ());
@@ -254,7 +272,9 @@ impl Service {
     }
 
     fn clear(&mut self, purge: bool) {
-        self.key = None;
+        if self.key.take().is_some() && self.can_persist && !purge {
+            self.send(Job::CancelPending);
+        }
         self.generation = self.generation.wrapping_add(1);
         self.plan = None;
         self.checked = None;
@@ -478,6 +498,93 @@ impl Drop for Service {
 mod tests {
     use super::*;
     use crate::{domain::clock::TimeSample, provider::mock};
+    #[test]
+    fn blocked_edits_recover_without_overwriting_newer_authority_or_explicit_clear() {
+        // Pause the real worker at its notifications, so both a timeout retry
+        // and a normal Sync can be the first job to find the erase unblocked.
+        for mode in ["ordinary", "retry", "clear", "lost", "purge", "new_key"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("metadata.json");
+            let marker = dir.path().join("metadata.json.purge");
+            let (seen, events) = mpsc::channel();
+            let (go, advance) = mpsc::channel();
+            let timeout = Duration::from_secs(5);
+            let mut service = Service::start(Some(path.clone()), move || {
+                let _ = seen.send(());
+                let _ = advance.recv_timeout(timeout);
+            })
+            .unwrap();
+            let wait = || events.recv_timeout(timeout).unwrap();
+            let next = || {
+                go.send(()).unwrap();
+                wait();
+            };
+            let now = TimeSample {
+                utc: SystemTime::now(),
+                monotonic: std::time::Instant::now(),
+            };
+            let mut update = ProviderUpdate {
+                account_epoch: 1,
+                plan: Some("ChatGPT Plus"),
+                confirmed_at: Some(now.monotonic),
+                subscription_scope: Scope::from_identity("demo", "bound@example.invalid"),
+                subscription_checked_at: Some(now.utc),
+                ..Default::default()
+            };
+            update.state.refreshed(mock::read(now), now.monotonic);
+            service.observe(true, 1, &update);
+            wait();
+            let key = service.edit_key().unwrap();
+            std::fs::write(&marker, b"foreign marker").unwrap();
+            let date = EndDate::parse("2032-03-14").unwrap();
+            assert!(service.set_manual(&key, Some(date)));
+            if mode == "clear" {
+                assert!(service.set_manual(&key, None)); // queued before the failure reply
+            }
+            next(); // erase is blocked
+            next(); // the accepted edit received Err (not a successful save)
+            assert!(service.edit_key().is_none());
+            if mode == "clear" {
+                next();
+            }
+            update.subscription_checked_at = Some(now.utc + CACHE_INTERVAL);
+            match mode {
+                "retry" | "clear" => {
+                    service.observe(true, 1, &update); // ordinary refresh while still blocked
+                    next();
+                    service.send(Job::RetryErase); // same job as the backoff timer
+                }
+                "new_key" => {
+                    update.account_epoch += 1;
+                    service.observe(true, 1, &update);
+                }
+                "lost" => {
+                    update.subscription_scope = None;
+                    service.observe(true, 1, &update);
+                    service.send(Job::RetryErase);
+                }
+                "purge" => service.observe(false, 1, &update),
+                _ => service.observe(true, 1, &update),
+            }
+            std::fs::remove_file(marker).unwrap();
+            drop(go); // release all callbacks; normal shutdown drains the FIFO
+            drop(service);
+            if matches!(mode, "lost" | "purge") {
+                assert!(!path.exists(), "{mode}");
+            } else {
+                let record: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                let expected = matches!(mode, "ordinary" | "retry").then_some("2032-03-14");
+                assert_eq!(record["manual_end"].as_str(), expected, "{mode}");
+                let checked = (now.utc + CACHE_INTERVAL)
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                assert_eq!(record["checked_at_utc"].as_u64(), Some(checked), "{mode}");
+            }
+        }
+    }
+
     #[test]
     fn temporary_loss_of_scope_hides_date_but_skipped_authoritative_revocation_erases_it() {
         let dir = tempfile::tempdir().unwrap();
