@@ -8,5 +8,6 @@ mod identity;
 #[cfg(windows)]
 pub mod platform;
 pub mod provider;
+pub mod subscription;
 #[cfg(windows)]
 mod ui;

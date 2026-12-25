@@ -86,6 +86,11 @@ impl Dashboard {
         }
     }
 
+    pub fn size_with_subscription(&self, mode: DashboardMode, card: bool) -> (i32, i32) {
+        let (width, height) = self.size(mode);
+        (width, height + if card { 136 } else { 0 })
+    }
+
     pub fn radius(&self, mode: DashboardMode) -> i32 {
         if mode == DashboardMode::Compact {
             self.compact_radius
@@ -94,7 +99,13 @@ impl Dashboard {
         }
     }
 
-    pub fn fit(&self, config: DashboardConfig, work: Rect, dpi: u32) -> Option<DashboardMode> {
+    pub fn fit(
+        &self,
+        config: DashboardConfig,
+        work: Rect,
+        dpi: u32,
+        card: bool,
+    ) -> Option<DashboardMode> {
         use DashboardMode::{Compact, Standard};
         let modes: &[_] = match config.mode {
             Compact => &[Compact],
@@ -110,13 +121,13 @@ impl Dashboard {
                 1
             })
             .find(|&mode| {
-                let (width, height) = self.size(mode);
+                let (width, height) = self.size_with_subscription(mode, card);
                 px(width, dpi) <= work.width() && px(height, dpi) <= work.height()
             })
     }
 
-    pub fn buttons(&self, mode: DashboardMode) -> [Rect; 2] {
-        let (width, height) = self.size(mode);
+    pub fn buttons(&self, mode: DashboardMode, card: bool) -> [Rect; 2] {
+        let (width, height) = self.size_with_subscription(mode, card);
         if mode == DashboardMode::Compact {
             [
                 button(width - 48, 20, 32),

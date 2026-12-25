@@ -1,4 +1,10 @@
-use std::thread;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 
 use tokio::sync::{mpsc, watch};
 use windows::Win32::{
@@ -16,6 +22,7 @@ use crate::{
 use super::USAGE_CHANGED;
 
 pub(super) struct Live {
+    subscription: Arc<AtomicBool>,
     config: Option<watch::Sender<(u64, ProviderConfig)>>,
     refresh: mpsc::Sender<Refresh>,
     updates: watch::Receiver<(u64, ProviderUpdate)>,
@@ -27,8 +34,11 @@ impl Live {
         hwnd: HWND,
         config: ProviderConfig,
         history: Option<Capture>,
+        subscription_enabled: bool,
     ) -> std::io::Result<Self> {
         let handle = hwnd.0 as isize;
+        let subscription = Arc::new(AtomicBool::new(subscription_enabled));
+        let gate = Arc::clone(&subscription);
         let (config, mut settings) = watch::channel((0, config));
         let (refresh, mut requests) = mpsc::channel(1);
         let (latest, updates) = watch::channel((0, ProviderUpdate::default()));
@@ -68,7 +78,12 @@ impl Live {
                             history.stale_after = config.stale_seconds;
                             history
                         });
-                        let mut worker = Worker::start_with_history(config, SystemClock, history);
+                        let mut worker = Worker::start_with_history(
+                            config,
+                            SystemClock,
+                            history,
+                            Arc::clone(&gate),
+                        );
                         let next = loop {
                             tokio::select! {
                                 biased;
@@ -91,11 +106,16 @@ impl Live {
                 });
             })?;
         Ok(Self {
+            subscription,
             config: Some(config),
             refresh,
             updates,
             thread: Some(thread),
         })
+    }
+
+    pub fn set_subscription_enabled(&self, enabled: bool) {
+        self.subscription.store(enabled, Ordering::Relaxed);
     }
 
     pub fn reconfigure(&self, revision: u64, config: ProviderConfig) {

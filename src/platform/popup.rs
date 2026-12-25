@@ -44,6 +44,89 @@ pub(super) fn local<'a>(locale: &Locale, ru: &'a str, en: &'a str) -> &'a str {
     }
 }
 
+/// Localized semantic rows are shared by the D2D card and accessible native settings text.
+pub(super) fn subscription_rows(
+    locale: &Locale,
+    sub: &crate::subscription::View,
+    connection: Connection,
+    now: SystemTime,
+) -> [String; 6] {
+    use crate::subscription::State;
+    let t = |ru, en| local(locale, ru, en);
+    let title = match sub.plan {
+        Some(plan) => format!("{} · {plan}", t("Подписка", "Subscription")),
+        None => t("Подписка · тариф неизвестен", "Subscription · unknown plan").to_owned(),
+    };
+    let period = sub.manual_end.map_or_else(
+        || {
+            if matches!(sub.state, State::Free) {
+                t("Бесплатный тариф", "Free plan")
+            } else {
+                t("Конец периода неизвестен", "Period end unknown")
+            }
+            .to_owned()
+        },
+        |d| format!("{} {d} UTC", t("Оплаченный период до", "Paid period ends")),
+    );
+    let status = match sub.state {
+        State::Error => t(
+            "Не удалось обновить сведения",
+            "Could not update subscription details",
+        ),
+        _ if sub.stale => t("Неактуальные данные", "Stale account data"),
+        _ if connection == Connection::Offline => t("Codex недоступен", "Codex offline"),
+        State::Free => t("Источник: Codex", "Source: Codex"),
+        State::Manual => t("Дата указана вручную", "Manually entered date"),
+        _ => t("Нет даты от Codex", "No date from Codex"),
+    };
+    let status = if sub.manual_end.is_some() && (sub.stale || matches!(sub.state, State::Error)) {
+        format!("{} · {status}", t("Вручную", "Manual"))
+    } else {
+        status.to_owned()
+    };
+    let remaining = match sub.remaining {
+        Some(_) if sub.manual_end.is_some_and(|date| date.utc() <= now) => {
+            t("Срок указанного периода прошёл", "Entered period has ended").to_owned()
+        }
+        Some((0, 0)) => t("Осталось менее часа", "Less than one hour left").to_owned(),
+        Some((d, h)) => format!(
+            "{}: {d} {} {h} {}",
+            t("Осталось", "Remaining"),
+            t("д", "d"),
+            t("ч", "h")
+        ),
+        None => t("Остаток: неизвестно", "Remaining: unknown").to_owned(),
+    };
+    let renewal = match sub.auto_renew {
+        Some(true) => t("Вкл.", "On"),
+        Some(false) => t("Выкл.", "Off"),
+        None => t("неизвестно", "unknown"),
+    };
+    let checked = sub
+        .checked_at
+        .and_then(crate::subscription::format_utc)
+        .map_or_else(
+            || t("не проверен", "not checked").to_owned(),
+            |v| format!("{v} UTC"),
+        );
+    let progress = sub
+        .elapsed_percent
+        .map(|percent| format!("{}%", percent.min(100)))
+        .unwrap_or_else(|| "—".into());
+    [
+        title,
+        period,
+        status,
+        remaining,
+        format!(
+            "{}: {renewal} · {}: {progress}",
+            t("Автопродление", "Auto-renew"),
+            t("Прогресс", "Progress")
+        ),
+        format!("{}: {checked}", t("Проверка аккаунта", "Account check")),
+    ]
+}
+
 pub(super) fn local_time(time: SystemTime) -> Option<SYSTEMTIME> {
     let seconds = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
     let ticks = seconds
@@ -152,6 +235,7 @@ pub(super) struct Frame<'a> {
     pub locale: &'a Locale,
     pub view: UsageView<'a>,
     pub plan: Option<&'static str>,
+    pub subscription: Option<&'a crate::subscription::View>,
     pub status: &'static str,
     pub history: Option<&'static str>,
     pub mode: DashboardMode,
@@ -474,7 +558,8 @@ impl Renderer {
         let palette = frame.palette;
         let locale = frame.locale;
         let compact = frame.mode == DashboardMode::Compact;
-        let (width, height) = dashboard.size(frame.mode);
+        let (width, height) =
+            dashboard.size_with_subscription(frame.mode, frame.subscription.is_some());
         let (width, height) = (width as f32, height as f32);
         let padding = dashboard.padding as f32;
         let card_width = (width - 2.0 * padding - dashboard.card_gap) / 2.0;
@@ -653,6 +738,16 @@ impl Renderer {
                     );
                 }
             }
+            if let Some(sub) = frame.subscription {
+                let top = if compact { 280.0 } else { 526.0 };
+                self.draw_subscription(
+                    surface,
+                    dashboard,
+                    &frame,
+                    sub,
+                    rect(padding, top, width - padding, top + 124.0),
+                );
+            }
             self.draw_footer(surface, &frame, padding, width, height);
         }
         Ok(())
@@ -693,6 +788,50 @@ impl Renderer {
                 );
             } else {
                 surface.text(value, format, bounds, ink);
+            }
+        }
+    }
+
+    fn draw_subscription(
+        &self,
+        surface: &Surface,
+        dashboard: &Dashboard,
+        frame: &Frame<'_>,
+        sub: &crate::subscription::View,
+        bounds: D2D_RECT_F,
+    ) {
+        let p = frame.palette;
+        let x = bounds.left + dashboard.card_padding;
+        let right = bounds.right - dashboard.card_padding;
+        let row =
+            |offset, height| rect(x, bounds.top + offset, right, bounds.top + offset + height);
+        let [title, period, status, remaining, conditions, synced] =
+            subscription_rows(frame.locale, sub, frame.view.connection, frame.now);
+        // SAFETY: All drawing is synchronous inside the live target's draw pass.
+        unsafe {
+            surface.panel(bounds, dashboard.card_radius, p);
+            surface.text(&title, &self.section, row(5., 23.), p.text);
+            surface.text(&period, &self.dashboard_body, row(30., 19.), p.text);
+            surface.text(&status, &self.footer, row(49., 16.), p.secondary);
+            surface.text(&remaining, &self.dashboard_body, row(66., 18.), p.text);
+            surface.text(&conditions, &self.footer, row(87., 15.), p.secondary);
+            surface.text(&synced, &self.footer, row(103., 16.), p.secondary);
+            if let Some(percent) = sub.elapsed_percent {
+                let bottom = bounds.bottom - 3.;
+                surface.brush.SetColor(&color(p.track));
+                surface
+                    .target
+                    .FillRectangle(&rect(x, bottom - 2., right, bottom), &surface.brush);
+                surface.brush.SetColor(&color(p.accent));
+                surface.target.FillRectangle(
+                    &rect(
+                        x,
+                        bottom - 2.,
+                        x + (right - x) * f32::from(percent.min(100)) / 100.,
+                        bottom,
+                    ),
+                    &surface.brush,
+                );
             }
         }
     }
@@ -1406,6 +1545,33 @@ mod tests {
     use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, GetPixel};
 
     #[test]
+    fn subscription_copy_distinguishes_period_end_from_cancellation_and_labels_manual_cache() {
+        use crate::subscription::{EndDate, State, View};
+        let now = EndDate::parse("2030-07-12").unwrap().utc();
+        let sub = View {
+            enabled: true,
+            plan: Some("ChatGPT Plus"),
+            state: State::Stale,
+            stale: true,
+            manual_end: EndDate::parse("2030-07-12"),
+            remaining: Some((0, 0)),
+            checked_at: Some(now),
+            ..Default::default()
+        };
+        let [title, period, source, remaining, renewal, last] =
+            subscription_rows(&Locale::English, &sub, Connection::Offline, now);
+        assert!(title.contains("ChatGPT Plus"));
+        assert_eq!(period, "Paid period ends 2030-07-12 UTC");
+        assert_eq!(source, "Manual · Stale account data");
+        assert_eq!(remaining, "Entered period has ended");
+        assert_eq!(renewal, "Auto-renew: unknown · Progress: —");
+        assert_eq!(last, "Account check: 2030-07-12 00:00 UTC");
+        let blank = subscription_rows(&Locale::Russian, &View::default(), Connection::Offline, now);
+        assert_eq!(blank[1], "Конец периода неизвестен");
+        assert_eq!(blank[2], "Codex недоступен");
+    }
+
+    #[test]
     fn native_dc_draws_all_dashboard_modes_in_both_palettes() {
         let tokens = Tokens::load().unwrap();
         let locale = Locale::Russian;
@@ -1448,70 +1614,100 @@ mod tests {
         };
         for palette in [tokens.themes.dark, tokens.themes.light] {
             for mode in [DashboardMode::Compact, DashboardMode::Standard] {
-                let (width, height) = tokens.dashboard.size(mode);
-                // SAFETY: The DC and its selected bitmap are private, 32-bit test resources.
-                let dc = Memory(unsafe { CreateCompatibleDC(None) });
-                assert!(!dc.0.is_invalid());
-                let (bitmap, _) = dib_section(dc.0, width, height).unwrap();
-                let _selected = Selected::new(&dc, bitmap.0).unwrap();
-                renderer
-                    .paint_to_dc(
-                        dc.0,
-                        96,
-                        &RECT {
-                            left: 0,
-                            top: 0,
-                            right: width,
-                            bottom: height,
-                        },
-                        &tokens.dashboard,
-                        Frame {
-                            palette,
-                            thresholds: Thresholds::new(40, 15).unwrap(),
-                            locale: &locale,
-                            view: UsageView {
-                                connection: Connection::Online,
-                                freshness: Freshness::Fresh,
-                                snapshot: Some(&snapshot),
-                                last_success: Some(now),
+                for card in [false, true] {
+                    let sub = crate::subscription::View {
+                        enabled: true,
+                        plan: Some("ChatGPT Plus"),
+                        state: crate::subscription::State::Manual,
+                        manual_end: crate::subscription::EndDate::parse("2030-07-12"),
+                        remaining: Some((12, 3)),
+                        checked_at: Some(now),
+                        ..Default::default()
+                    };
+                    let (width, height) = tokens.dashboard.size_with_subscription(mode, card);
+                    // SAFETY: The DC and its selected bitmap are private, 32-bit test resources.
+                    let dc = Memory(unsafe { CreateCompatibleDC(None) });
+                    assert!(!dc.0.is_invalid());
+                    let (bitmap, _) = dib_section(dc.0, width, height).unwrap();
+                    let _selected = Selected::new(&dc, bitmap.0).unwrap();
+                    renderer
+                        .paint_to_dc(
+                            dc.0,
+                            96,
+                            &RECT {
+                                left: 0,
+                                top: 0,
+                                right: width,
+                                bottom: height,
                             },
-                            plan: Some("Plus · демо"),
-                            status: "Подключено",
-                            history: None,
-                            mode,
-                            options: DashboardConfig::default(),
-                            analytics: Some(&analytics),
-                            analytics_config: AnalyticsConfig::default(),
-                            now,
-                        },
-                    )
-                    .unwrap();
-                let sample = |x, y| {
-                    // SAFETY: Coordinates and DC belong to this initialized bitmap.
-                    unsafe { GetPixel(dc.0, x, y) }
-                };
-                assert_eq!(sample(8, 51), crate::platform::colorref(palette.window));
-                assert_eq!(sample(35, 110), crate::platform::colorref(palette.card));
-                if mode != DashboardMode::Compact {
-                    assert_eq!(sample(28, 420), crate::platform::colorref(palette.card));
-                    let card = crate::platform::colorref(palette.card);
-                    // The 5H forecast appears only in the summary, the 7D forecast still
-                    // appears in its card, and the Pace note occupies the heading row.
-                    assert!((252..281).all(|y| (40..174).all(|x| sample(x, y) == card)));
-                    assert!((252..281).any(|y| (225..355).any(|x| sample(x, y) != card)));
-                    assert!((405..422).any(|y| (138..365).any(|x| sample(x, y) != card)));
-                    let accent = crate::platform::colorref(palette.accent).0.to_le_bytes();
-                    assert!((320..363).any(|line| (30..178).any(|x| {
-                        let ink = sample(x, line).0.to_le_bytes();
-                        ink[..3]
-                            .iter()
-                            .zip(accent)
-                            .map(|(&actual, expected)| {
-                                (i32::from(actual) - i32::from(expected)).pow(2)
-                            })
-                            .sum::<i32>()
-                            < 70_i32.pow(2)
-                    })));
+                            &tokens.dashboard,
+                            Frame {
+                                palette,
+                                thresholds: Thresholds::new(40, 15).unwrap(),
+                                locale: &locale,
+                                view: UsageView {
+                                    connection: Connection::Online,
+                                    freshness: Freshness::Fresh,
+                                    snapshot: Some(&snapshot),
+                                    last_success: Some(now),
+                                },
+                                plan: Some("Plus · демо"),
+                                subscription: card.then_some(&sub),
+                                status: "Подключено",
+                                history: None,
+                                mode,
+                                options: DashboardConfig::default(),
+                                analytics: Some(&analytics),
+                                analytics_config: AnalyticsConfig::default(),
+                                now,
+                            },
+                        )
+                        .unwrap();
+                    let sample = |x, y| {
+                        // SAFETY: Coordinates and DC belong to this initialized bitmap.
+                        unsafe { GetPixel(dc.0, x, y) }
+                    };
+                    assert_eq!(sample(8, 51), crate::platform::colorref(palette.window));
+                    assert_eq!(sample(35, 110), crate::platform::colorref(palette.card));
+                    if card {
+                        let top = if mode == DashboardMode::Compact {
+                            280
+                        } else {
+                            526
+                        };
+                        let bg = crate::platform::colorref(palette.card);
+                        // The actual Dashboard entry point must draw the card and all six rows.
+                        assert_eq!(sample(22, top + 60), bg);
+                        for (start, end) in
+                            [(5, 28), (30, 49), (49, 65), (66, 84), (87, 102), (103, 119)]
+                        {
+                            assert!(
+                                (top + start..top + end)
+                                    .any(|y| (28..width - 28).any(|x| sample(x, y) != bg))
+                            );
+                        }
+                    }
+                    if mode != DashboardMode::Compact {
+                        assert_eq!(sample(28, 420), crate::platform::colorref(palette.card));
+                        let card = crate::platform::colorref(palette.card);
+                        // The 5H forecast appears only in the summary, the 7D forecast still
+                        // appears in its card, and the Pace note occupies the heading row.
+                        assert!((252..281).all(|y| (40..174).all(|x| sample(x, y) == card)));
+                        assert!((252..281).any(|y| (225..355).any(|x| sample(x, y) != card)));
+                        assert!((405..422).any(|y| (138..365).any(|x| sample(x, y) != card)));
+                        let accent = crate::platform::colorref(palette.accent).0.to_le_bytes();
+                        assert!((320..363).any(|line| (30..178).any(|x| {
+                            let ink = sample(x, line).0.to_le_bytes();
+                            ink[..3]
+                                .iter()
+                                .zip(accent)
+                                .map(|(&actual, expected)| {
+                                    (i32::from(actual) - i32::from(expected)).pow(2)
+                                })
+                                .sum::<i32>()
+                                < 70_i32.pow(2)
+                        })));
+                    }
                 }
             }
         }
@@ -1603,6 +1799,7 @@ mod tests {
                     last_success: Some(now),
                 },
                 plan: None,
+                subscription: None,
                 status: "",
                 history: None,
                 mode: DashboardMode::Standard,
@@ -1698,15 +1895,15 @@ mod tests {
         };
         let mut config = DashboardConfig::default();
         assert_eq!(
-            tokens.dashboard.fit(config, work, 144),
+            tokens.dashboard.fit(config, work, 144, false),
             Some(DashboardMode::Standard)
         );
         assert_eq!(
-            tokens.dashboard.fit(config, work, 192),
+            tokens.dashboard.fit(config, work, 192, false),
             Some(DashboardMode::Compact)
         );
         config.adaptive_layout = false;
-        assert_eq!(tokens.dashboard.fit(config, work, 192), None);
+        assert_eq!(tokens.dashboard.fit(config, work, 192, false), None);
         assert_eq!(tokens.dashboard.size(DashboardMode::Compact), (340, 332));
         assert_eq!(tokens.dashboard.size(DashboardMode::Standard), (400, 560));
     }

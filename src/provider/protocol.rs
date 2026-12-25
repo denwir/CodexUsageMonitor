@@ -20,6 +20,17 @@ impl Account {
         self.identifiable() && previous == Some(self)
     }
 
+    /// Optional routing/plan fields can disappear temporarily with a legacy CLI.
+    /// Their absence invalidates editing but is not evidence that an account changed.
+    pub(super) fn confirms_change(&self, before: &Self) -> bool {
+        fn differs(a: Option<&str>, b: Option<&str>) -> bool {
+            a.zip(b).is_some_and(|(a, b)| a != b)
+        }
+        differs(self.email.as_deref(), before.email.as_deref())
+            || differs(self.workspace.as_deref(), before.workspace.as_deref())
+            || differs(self.display_plan(), before.display_plan())
+    }
+
     pub(super) fn identifiable(&self) -> bool {
         self.email.is_some()
     }
@@ -45,6 +56,16 @@ impl Account {
             return None;
         }
         crate::identity::history_scope(key, workspace, email)
+    }
+
+    /// A persisted manual date requires agreement between two official replies.
+    /// Older CLIs may still display the plan without binding any billing metadata.
+    pub(super) fn subscription_scope(&self, limits: &Value) -> Option<crate::subscription::Scope> {
+        let workspace = self.workspace.as_deref()?;
+        if limits.get("accountId")?.as_str()? != workspace {
+            return None;
+        }
+        crate::subscription::Scope::from_identity(workspace, self.email.as_deref()?)
     }
 
     pub(super) fn display_plan(&self) -> Option<&'static str> {

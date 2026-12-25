@@ -60,6 +60,7 @@ use crate::{
     },
     history::{self, History},
     provider::app_server::{ProviderError, ProviderUpdate, Refresh},
+    subscription::{self, EditKey, EndDate},
     ui::{Palette, Rect, ResolvedTheme, Rgb, Tokens, icon_pixels, place_popup, px},
 };
 
@@ -86,6 +87,7 @@ const TRAY_UNAVAILABLE: u32 = WM_APP + 11;
 const CLEAR_HISTORY: u32 = WM_APP + 12;
 const HISTORY_CHANGED: u32 = WM_APP + 13;
 const SAVE_READY: u32 = WM_APP + 14;
+const SUB_CHANGED: u32 = WM_APP + 15;
 const TRAY_WARNING_ATTEMPTS: u8 = 10;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY; // ShellAPI.h macro
 const OPEN: usize = 1001;
@@ -367,9 +369,21 @@ pub fn run_tray(
                 hwnd,
                 config.provider.clone(),
                 history.as_ref().map(|history| history.capture.clone()),
+                config.subscription.enabled,
             )
             .map_err(|error| Error::new(E_FAIL, error.to_string()))?,
             history,
+            subscription_path: subscription_path(
+                config_path.as_deref(),
+                local_app_data.as_deref(),
+                portable,
+            ),
+            subscription: None,
+            subscription_editor: None,
+            subscription_baseline: String::new(),
+            pending_manual: None,
+            saving_manual: None,
+            subscription_card: false,
             update: ProviderUpdate::default(),
             provider_revision: 0,
             freshness: Freshness::Missing,
@@ -398,6 +412,7 @@ pub fn run_tray(
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const app as isize);
         let _attachment = Attachment(hwnd);
+        app.borrow_mut().observe_subscription();
         app.borrow_mut().try_register_tray();
         app.borrow_mut().configure_widget();
         let result = message_loop(hwnd, &app);
@@ -588,6 +603,13 @@ struct App {
     tray_retry: Option<u8>,
     live: Live,
     history: Option<History>,
+    subscription_path: Option<PathBuf>,
+    subscription: Option<subscription::Service>,
+    subscription_editor: Option<EditKey>,
+    subscription_baseline: String,
+    pending_manual: Option<(EditKey, Option<EndDate>)>,
+    saving_manual: Option<(EditKey, Option<EndDate>, bool)>,
+    subscription_card: bool,
     update: ProviderUpdate,
     provider_revision: u64,
     freshness: Freshness,
@@ -654,6 +676,11 @@ impl App {
                 WM_ACTIVATE if wparam.0 & 0xFFFF == WA_INACTIVE as usize => self.hide(),
                 WM_CLOSE => self.hide(),
                 USAGE_CHANGED => self.sync_usage(),
+                SUB_CHANGED => {
+                    self.finish_manual();
+                    self.sync_subscription_editor(false);
+                    self.invalidate();
+                }
                 CLEAR_HISTORY => self.clear_history(),
                 HISTORY_CHANGED => {
                     self.observe_smart_analytics();
@@ -849,6 +876,7 @@ impl App {
                 self.requested_resets = [None; 2];
             }
             self.update = next;
+            self.observe_subscription();
             self.observe_limit_notifications();
         }
         self.freshness = usage_view(
@@ -990,7 +1018,11 @@ impl App {
             }
             let dashboard = &self.tokens.dashboard;
             let work = as_rect(info.rcWork);
-            let Some(mode) = dashboard.fit(self.config.ui.dashboard, work, dpi) else {
+            let card = self.config.subscription.enabled
+                && dashboard
+                    .fit(self.config.ui.dashboard, work, dpi, true)
+                    .is_some();
+            let Some(mode) = dashboard.fit(self.config.ui.dashboard, work, dpi, card) else {
                 self.hide();
                 return Err(Error::new(
                     E_FAIL,
@@ -998,7 +1030,8 @@ impl App {
                 ));
             };
             self.dashboard_mode = mode;
-            let (width, height) = dashboard.size(mode);
+            self.subscription_card = card;
+            let (width, height) = dashboard.size_with_subscription(mode, card);
             let bounds = place_popup(
                 as_rect(anchor),
                 work,
@@ -1023,7 +1056,7 @@ impl App {
             }
             for (button, rect) in [self.settings, self.refresh]
                 .into_iter()
-                .zip(dashboard.buttons(mode))
+                .zip(dashboard.buttons(mode, card))
             {
                 let (left, top) = (px(rect.left, dpi), px(rect.top, dpi));
                 SetWindowPos(
@@ -1419,6 +1452,188 @@ impl App {
         }
     }
 
+    fn observe_subscription(&mut self) {
+        let enabled = self.config.subscription.enabled;
+        self.live.set_subscription_enabled(enabled);
+        if !enabled {
+            // Do not rebind to an old account observation on a later opt-in.
+            self.update.subscription_scope = None;
+            self.update.subscription_checked_at = None;
+        }
+        if enabled && self.subscription.is_none() {
+            let hwnd = self.hwnd.0 as isize;
+            self.subscription =
+                subscription::Service::start(self.subscription_path.clone(), move || {
+                    // SAFETY: Worker is joined before the owning HWND is destroyed; no pointers are posted.
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd as *mut _)),
+                            SUB_CHANGED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                })
+                .ok();
+        }
+        if let Some(service) = &mut self.subscription {
+            service.observe(enabled, self.provider_revision, &self.update);
+        }
+        self.finish_manual();
+        self.sync_subscription_editor(false);
+    }
+
+    fn sync_subscription_editor(&mut self, force: bool) {
+        let Some(dialog) = &self.dialog else { return };
+        let key = self
+            .subscription
+            .as_ref()
+            .and_then(subscription::Service::edit_key);
+        let view = self
+            .subscription
+            .as_ref()
+            .map(|s| s.view(SystemTime::now()));
+        let date = view
+            .as_ref()
+            .filter(|_| key.is_some())
+            .and_then(|v| v.manual_end)
+            .map(|date| date.to_string())
+            .unwrap_or_default();
+        if force
+            || key != self.subscription_editor
+            || (date != self.subscription_baseline
+                && dialog.manual_date() == self.subscription_baseline)
+        {
+            dialog.bind_subscription(&date, key.is_some(), &self.locale);
+            if !force && self.subscription_editor.is_some() && self.subscription_editor != key {
+                dialog.subscription_message(local(
+                    &self.locale,
+                    "Привязка аккаунта изменилась. Несохранённая дата сброшена.",
+                    "Account binding changed. Any unsaved date was discarded.",
+                ));
+            }
+            self.subscription_editor = key;
+            self.subscription_baseline = date;
+        }
+        if self.config.subscription.enabled {
+            let fallback = subscription::View::unavailable(true);
+            let rows = popup::subscription_rows(
+                &self.locale,
+                view.as_ref().unwrap_or(&fallback),
+                self.update.state.connection(),
+                SystemTime::now(),
+            );
+            dialog.subscription_summary(&rows.join("\r\n"));
+        } else {
+            dialog.subscription_summary("");
+        }
+        let t = |ru, en| local(&self.locale, ru, en);
+        let hint = if self
+            .subscription
+            .as_ref()
+            .is_some_and(subscription::Service::cleanup_failed)
+        {
+            Some(t(
+                "Не удалось удалить локальные метаданные подписки. Проверьте доступ на запись.",
+                "Could not remove local subscription metadata. Check write permissions.",
+            ))
+        } else if self.config.subscription.enabled && key.is_none() {
+            let state = view.as_ref().map(|v| v.state);
+            Some(
+                if state.is_none() || state == Some(subscription::State::Error) {
+                    t(
+                        "Не удалось обновить сведения о подписке. Обновите панель (F5) и проверьте доступ к локальному хранилищу.",
+                        "Could not update subscription details. Refresh the Dashboard (F5) and check local storage access.",
+                    )
+                } else if state == Some(subscription::State::Free) {
+                    t(
+                        "У бесплатного тарифа нет оплаченного периода.",
+                        "A free plan has no paid period.",
+                    )
+                } else if view.as_ref().is_some_and(|v| v.stale)
+                    || self.update.state.connection() == Connection::Offline
+                {
+                    t(
+                        "Нет свежей проверки аккаунта. После подключения нажмите F5 на панели.",
+                        "No fresh account check. Reconnect, then press F5 on the Dashboard.",
+                    )
+                } else if view.as_ref().is_some_and(|v| v.plan.is_some()) {
+                    t(
+                        "Тариф известен. Пока Codex не подтвердит привязку к аккаунту и рабочей области, ввод даты закрыт. Обновите панель (F5).",
+                        "Plan known. Date entry needs a verified account and workspace binding. Refresh the Dashboard (F5).",
+                    )
+                } else {
+                    t(
+                        "Codex пока не подтвердил платный аккаунт. Проверьте подключение и обновите панель (F5).",
+                        "A paid account is not verified yet. Check the connection and refresh the Dashboard (F5).",
+                    )
+                },
+            )
+        } else {
+            None
+        };
+        if let Some(message) = hint {
+            dialog.subscription_message(message);
+        }
+    }
+
+    /// Keep a Save-and-close dialog open until the worker has persisted the requested value.
+    fn finish_manual(&mut self) {
+        let Some((key, date, close)) = self.saving_manual else {
+            return;
+        };
+        let service = self.subscription.as_ref();
+        let same_binding = service.and_then(subscription::Service::edit_key) == Some(key);
+        if same_binding && service.and_then(|s| s.view(SystemTime::now()).manual_end) != date {
+            return;
+        }
+        self.saving_manual = None;
+        if let Some(dialog) = &self.dialog {
+            // SAFETY: Settings are owned by this UI thread.
+            unsafe {
+                let _ = EnableWindow(dialog.hwnd(), true);
+            }
+        }
+        self.sync_subscription_editor(true);
+        if same_binding && close {
+            self.close_settings();
+        } else if !same_binding && let Some(dialog) = &self.dialog {
+            dialog.subscription_message(local(
+                &self.locale,
+                "Не удалось подтвердить запись даты для прежнего аккаунта.",
+                "Could not confirm the date was saved for the original account.",
+            ));
+        }
+    }
+
+    fn save_manual(&mut self, pending: Option<(EditKey, Option<EndDate>)>, close: bool) -> bool {
+        if let Some((key, date)) = pending {
+            if !self
+                .subscription
+                .as_mut()
+                .is_some_and(|s| s.set_manual(&key, date))
+            {
+                self.settings_error(local(
+                    &self.locale,
+                    "Аккаунт изменился или недоступен. Дата не сохранена.",
+                    "Account changed or unavailable. The date was not saved.",
+                ));
+                self.sync_subscription_editor(true);
+                return false;
+            }
+            self.saving_manual = Some((key, date, close));
+            if let Some(dialog) = &self.dialog {
+                dialog.subscription_message(local(&self.locale, "Сохраняем дату…", "Saving date…"));
+                // SAFETY: The editor and all controls belong to this UI thread.
+                unsafe {
+                    let _ = EnableWindow(dialog.hwnd(), false);
+                }
+            }
+            return false;
+        }
+        true
+    }
+
     fn open_settings(&mut self) {
         match settings::Dialog::open(
             self.hwnd,
@@ -1432,6 +1647,7 @@ impl App {
             Ok(dialog) => {
                 dialog.set_history_message(self.history_settings_label());
                 self.dialog = Some(dialog);
+                self.sync_subscription_editor(true);
                 if self.config.ui.mode == Mode::Tray {
                     self.configure_widget();
                     if let Some(monitors) = &mut self.monitors {
@@ -1448,7 +1664,7 @@ impl App {
     }
 
     fn start_save(&mut self, close: bool) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.saving_manual.is_some() {
             return;
         }
         let Some(dialog) = &self.dialog else { return };
@@ -1467,13 +1683,51 @@ impl App {
                 return;
             }
         };
+        let draft = dialog.manual_date();
+        let pending = if next.subscription.enabled && draft != self.subscription_baseline {
+            let date = if draft.is_empty() {
+                None
+            } else if let Some(parsed) = EndDate::parse(&draft) {
+                Some(parsed)
+            } else {
+                self.settings_error(local(
+                    &self.locale,
+                    "Введите существующую дату в формате ГГГГ-ММ-ДД.",
+                    "Enter a valid date in YYYY-MM-DD format.",
+                ));
+                return;
+            };
+            let Some(key) = self.subscription_editor.filter(|key| {
+                self.subscription
+                    .as_ref()
+                    .and_then(subscription::Service::edit_key)
+                    .as_ref()
+                    == Some(key)
+            }) else {
+                self.settings_error(local(
+                    &self.locale,
+                    "Аккаунт не подтверждён. Дата не сохранена.",
+                    "Account is not verified. The date was not saved.",
+                ));
+                return;
+            };
+            Some((key, date))
+        } else {
+            None
+        };
         if next == self.config {
+            if !self.save_manual(pending, close) {
+                return;
+            }
             if close {
                 self.close_settings();
             }
             return;
         }
         self.queue_save(next);
+        if self.pending.is_some() {
+            self.pending_manual = pending;
+        }
         self.close_after_save = close && self.pending.is_some();
     }
 
@@ -1551,16 +1805,18 @@ impl App {
             }
         }
         let close = std::mem::take(&mut self.close_after_save);
+        let pending_manual = self.pending_manual.take();
         match result {
             Ok(config) => {
                 let reopen =
                     !close && self.dialog.is_some() && self.config.ui.locale != config.ui.locale;
-                if close || reopen {
-                    self.close_settings();
-                }
                 self.apply_settings(config);
                 if reopen {
+                    self.close_settings();
                     self.open_settings();
+                }
+                if self.save_manual(pending_manual, close) && close {
+                    self.close_settings();
                 }
             }
             Err(error) => self.settings_error(&error),
@@ -1618,6 +1874,7 @@ impl App {
         }
         self.locale = config.ui.locale;
         self.config = config;
+        self.observe_subscription();
         let appearance = resolve_theme(&self.tokens, &self.config.ui, self.system_ui.as_ref());
         self.appearance = appearance;
         if let Some(surface) = &self.surface {
@@ -1654,7 +1911,7 @@ impl App {
     }
 
     fn settings_close_action(&mut self, action: usize, section: usize) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.saving_manual.is_some() {
             return;
         }
         let Some(dialog) = &self.dialog else { return };
@@ -1663,9 +1920,9 @@ impl App {
             return;
         }
         if action == 1
-            || dialog
-                .read(&self.config)
-                .is_ok_and(|draft| draft == self.config)
+            || dialog.read(&self.config).is_ok_and(|draft| {
+                draft == self.config && dialog.manual_date() == self.subscription_baseline
+            })
         {
             self.close_settings();
             return;
@@ -1831,6 +2088,12 @@ impl App {
             return;
         }
         let history = self.history_label();
+        let subscription = self.subscription_card.then(|| {
+            self.subscription
+                .as_ref()
+                .map(|service| service.view(SystemTime::now()))
+                .unwrap_or_else(|| subscription::View::unavailable(true))
+        });
         let analytics = (self.dashboard_mode != DashboardMode::Compact)
             .then(|| self.current_analytics())
             .flatten();
@@ -1857,6 +2120,7 @@ impl App {
                     view,
                     status,
                     plan: self.update.plan,
+                    subscription: subscription.as_ref(),
                     history,
                     mode: self.dashboard_mode,
                     options: self.config.ui.dashboard,
@@ -1951,6 +2215,33 @@ impl App {
             }
         }
     }
+}
+
+/// Keep the feature sidecar distinct even when an explicit config uses its reserved basename.
+fn subscription_path(
+    config: Option<&Path>,
+    local: Option<&Path>,
+    portable: bool,
+) -> Option<PathBuf> {
+    const NAME: &str = "codex-usage-monitor.subscription.v1.json";
+    if config
+        .and_then(Path::file_name)
+        .is_some_and(|s| s.eq_ignore_ascii_case(NAME))
+    {
+        return None;
+    }
+    history::path(config, local, portable).map(|p| p.with_file_name(NAME))
+}
+
+#[test]
+fn explicit_config_never_doubles_as_the_subscription_sidecar() {
+    let c = Path::new("C:/test/CODEX-usage-MONITOR.subscription.v1.JSON");
+    assert!(subscription_path(Some(c), None, true).is_none());
+    let ordinary = Path::new("C:/test/settings.toml");
+    assert_eq!(
+        subscription_path(Some(ordinary), None, true),
+        Some(ordinary.with_file_name("codex-usage-monitor.subscription.v1.json"))
+    );
 }
 
 fn persist_settings(

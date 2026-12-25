@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="620" viewBox="0 0 1000 620" role="img" aria-labelledby="title desc">
+<title id="title">Subscription Monitor · review mockup</title>
+<desc id="desc">Synthetic data, not a Windows screenshot. Dark compact Dashboard, light Standard Dashboard card excerpt and light manual-date settings excerpt.</desc>
+<style>text{font-family:"Segoe UI Variable Text","Segoe UI",sans-serif} .mono{font-variant-numeric:tabular-nums}</style>
+<rect x="0" y="0" width="1000" height="620" rx="0" fill="#F3F3F3" stroke="none"/>
+<text x="34" y="40" fill="#252525" font-size="25" font-weight="600" text-anchor="start">Subscription Monitor</text>
+<text x="34" y="65" fill="#616161" font-size="14" font-weight="400" text-anchor="start">Review mockup · synthetic data · not a native Windows screenshot</text>
+<text x="34" y="102" fill="#252525" font-size="14" font-weight="600" text-anchor="start">01   Компактная панель  /  Тёмная тема</text>
+<text x="422" y="102" fill="#252525" font-size="14" font-weight="600" text-anchor="start">02   Standard Dashboard  /  Light · card excerpt</text>
+<rect x="34" y="118" width="340" height="468" rx="12" fill="#202020" stroke="#404040"/>
+<text x="50" y="153" fill="#F5F5F5" font-size="16" font-weight="600" text-anchor="start">Codex Usage</text>
+<text x="50" y="173" fill="#A6A6A6" font-size="11" font-weight="400" text-anchor="start">ChatGPT Plus</text>
+<rect x="326" y="138" width="32" height="32" rx="6" fill="#303030" stroke="#404040"/>
+<polygon fill="none" stroke="#F5F5F5" stroke-width="1.2" stroke-linejoin="round" points="346.93,153.68 349.31,153.84 349.31,156.16 346.93,156.32 346.42,157.55 347.99,159.35 346.35,160.99 344.55,159.42 343.32,159.93 343.16,162.31 340.84,162.31 340.68,159.93 339.45,159.42 337.65,160.99 336.01,159.35 337.58,157.55 337.07,156.32 334.69,156.16 334.69,153.84 337.07,153.68 337.58,152.45 336.01,150.65 337.65,149.01 339.45,150.58 340.68,150.07 340.84,147.69 343.16,147.69 343.32,150.07 344.55,150.58 346.35,149.01 347.99,150.65 346.42,152.45"/><circle cx="342" cy="155" r="2.4" fill="none" stroke="#F5F5F5" stroke-width="1.2"/>
+<rect x="50" y="190" width="148" height="196" rx="8" fill="#2B2B2B" stroke="#404040"/>
+<text x="124" y="213" fill="#F5F5F5" font-size="13" font-weight="400" text-anchor="middle">5-часовой лимит</text>
+<circle cx="124" cy="276" r="44" fill="none" stroke="#454545" stroke-width="7"/><circle cx="124" cy="276" r="44" fill="none" stroke="#54C78B" stroke-width="7" stroke-linecap="round" stroke-dasharray="204.54 277" transform="rotate(-90 124 276)"/>
+<text x="124" y="279" fill="#F5F5F5" font-size="30" font-weight="600" text-anchor="middle">74%</text>
+<text x="124" y="297" fill="#A6A6A6" font-size="11" font-weight="400" text-anchor="middle">осталось</text>
+<text x="124" y="342" fill="#A6A6A6" font-size="11" font-weight="400" text-anchor="middle">До сброса</text>
+<text x="124" y="361" fill="#F5F5F5" font-size="16" font-weight="400" text-anchor="middle">2 ч 40 мин</text>
+<text x="124" y="377" fill="#A6A6A6" font-size="11" font-weight="400" text-anchor="middle">10 апр. · 14:40</text>
+<rect x="210" y="190" width="148" height="196" rx="8" fill="#2B2B2B" stroke="#404040"/>
+<text x="284" y="213" fill="#F5F5F5" font-size="13" font-weight="400" text-anchor="middle">Недельный лимит</text>
+<circle cx="284" cy="276" r="44" fill="none" stroke="#454545" stroke-width="7"/><circle cx="284" cy="276" r="44" fill="none" stroke="#54C78B" stroke-width="7" stroke-linecap="round" stroke-dasharray="116.09 277" transform="rotate(-90 284 276)"/>
+<text x="284" y="279" fill="#F5F5F5" font-size="30" font-weight="600" text-anchor="middle">42%</text>
+<text x="284" y="297" fill="#A6A6A6" font-size="11" font-weight="400" text-anchor="middle">осталось</text>
+<text x="284" y="342" fill="#A6A6A6" font-size="11" font-weight="400" text-anchor="middle">До сброса</text>
+<text x="284" y="361" fill="#F5F5F5" font-size="16" font-weight="400" text-anchor="middle">3 д 1 ч</text>
+<text x="284" y="377" fill="#A6A6A6" font-size="11" font-weight="400" text-anchor="middle">13 апр. · 13:00</text>
+<rect x="50" y="398" width="308" height="124" rx="10" fill="#2B2B2B" stroke="#404040"/>
+<text x="62" y="419" fill="#F5F5F5" font-size="14" font-weight="600" text-anchor="start">Подписка · ChatGPT Plus</text>
+<text x="62" y="442" fill="#F5F5F5" font-size="12" font-weight="400" text-anchor="start">Оплаченный период до 2030-04-15 UTC</text>
+<text x="62" y="459" fill="#A6A6A6" font-size="11" font-weight="400" text-anchor="start">Дата указана вручную</text>
+<text x="62" y="478" fill="#F5F5F5" font-size="12" font-weight="400" text-anchor="start">Осталось: 4 д 12 ч</text>
+<text x="62" y="497" fill="#A6A6A6" font-size="11" font-weight="400" text-anchor="start">Автопродление: неизвестно · Прогресс: —</text>
+<text x="62" y="514" fill="#A6A6A6" font-size="11" font-weight="400" text-anchor="start">Проверка аккаунта: 2030-04-10 12:00 UTC</text>
+<rect x="50" y="537" width="308" height="1" rx="0" fill="#404040" stroke="none"/>
+<text x="61" y="562" fill="#A6A6A6" font-size="11" font-weight="400" text-anchor="start">Подключено · 0 с назад</text>
+<rect x="330" y="542" width="28" height="28" rx="5" fill="#303030" stroke="#404040"/>
+<text x="344" y="562" fill="#F5F5F5" font-size="16" font-weight="400" text-anchor="middle">↻</text>
+<rect x="422" y="118" width="402" height="154" rx="14" fill="#F3F3F3" stroke="#DDDDDD"/>
+<rect x="439" y="132" width="368" height="124" rx="10" fill="#FFFFFF" stroke="#DDDDDD"/>
+<text x="451" y="153" fill="#1B1B1B" font-size="14" font-weight="600" text-anchor="start">Subscription · ChatGPT Plus</text>
+<text x="451" y="176" fill="#1B1B1B" font-size="12" font-weight="400" text-anchor="start">Period end unknown</text>
+<text x="451" y="193" fill="#616161" font-size="11" font-weight="400" text-anchor="start">No date from Codex</text>
+<text x="451" y="212" fill="#1B1B1B" font-size="12" font-weight="400" text-anchor="start">Remaining: unknown</text>
+<text x="451" y="231" fill="#616161" font-size="11" font-weight="400" text-anchor="start">Auto-renew: unknown · Progress: —</text>
+<text x="451" y="248" fill="#616161" font-size="11" font-weight="400" text-anchor="start">Account check: 2030-04-10 12:00 UTC</text>
+<text x="422" y="317" fill="#252525" font-size="14" font-weight="600" text-anchor="start">03   Settings  /  Subscription · form excerpt</text>
+<rect x="422" y="334" width="535" height="252" rx="12" fill="#F3F3F3" stroke="#DDDDDD"/>
+<text x="444" y="375" fill="#1B1B1B" font-size="20" font-weight="600" text-anchor="start">Subscription</text>
+<rect x="444" y="407" width="17" height="17" rx="3" fill="#0067C0" stroke="none"/>
+<text x="452" y="420" fill="#FFF" font-size="12" font-weight="600" text-anchor="middle">✓</text>
+<text x="470" y="420" fill="#1B1B1B" font-size="13" font-weight="400" text-anchor="start">Enable subscription monitor</text>
+<text x="444" y="453" fill="#1B1B1B" font-size="13" font-weight="400" text-anchor="start">Period end (YYYY-MM-DD, 00:00 UTC)</text>
+<rect x="444" y="461" width="278" height="28" rx="3" fill="#FFFFFF" stroke="#858585"/>
+<text x="453" y="480" fill="#1B1B1B" font-size="13" font-weight="400" text-anchor="start">2030-04-15</text>
+<text x="444" y="521" fill="#616161" font-size="12" font-weight="400" text-anchor="start">Manual date. Clear the field to remove it.</text>
+<text x="444" y="540" fill="#616161" font-size="12" font-weight="400" text-anchor="start">Turning off monitoring requests deletion of the saved date.</text>
+</svg>

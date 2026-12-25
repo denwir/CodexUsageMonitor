@@ -17,6 +17,20 @@ pub struct Config {
     pub history: HistoryConfig,
     pub analytics: AnalyticsConfig,
     pub notifications: NotificationConfig,
+    #[serde(skip_serializing_if = "SubscriptionConfig::disabled")]
+    pub subscription: SubscriptionConfig,
+}
+
+/// No billing data or account identity is stored in the application configuration.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubscriptionConfig {
+    pub enabled: bool,
+}
+impl SubscriptionConfig {
+    fn disabled(&self) -> bool {
+        !self.enabled
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

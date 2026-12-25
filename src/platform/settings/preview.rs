@@ -353,6 +353,7 @@ impl Preview {
                             last_success: snapshot.map(|snapshot| snapshot.observed_at_utc),
                         },
                         plan: None,
+                        subscription: None,
                         status: status_text(
                             &locale,
                             fixture.scenario.connection,

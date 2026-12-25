@@ -32,6 +32,10 @@
 Release build; idle 5 min after warmup; record working set/private bytes, CPU normalized to machine capacity, provider process tree separately, EXE size and UI startup latency (10 runs). Report hardware, OS, CLI version. Targets in SPEC are goals; deviations documented, not hidden.
 
 For M8.6, use separate portable fixture profiles with the same taskbar position, appearance, history settings, display and provider executable. Record widget and Dashboard visibility in each sample. Measure cached Dashboard and preview to the first changed pixels, and widget switching to the first visible geometry for the requested style. Record handle counts and private bytes after repeated UI cycles with the windows closed. Report restart and fixture shutdown checks separately from graphics handle counts.
+
+## Subscription Monitor
+Run `cargo test --locked --all-features --test subscription_monitor` with the synthetic App Server, then the full Windows Quality Gate. The [manual Windows checklist](docs/SUBSCRIPTION_MONITOR.md#проверка-на-windows-11-x64) includes opt-out, manual date and UTC boundaries, account isolation, stale/offline states, Dashboard fit, local metadata cleanup and paired resource measurements. Actual payment period and automatic-renewal verification are not applicable until a documented source exists. Distinguish cross-target compilation and synthetic tests from native GUI and owner-authorized live account acceptance.
+
 ## Release gate
 fmt/clippy/test/build pass on Windows; manual matrix results with evidence; no known critical defects, no secrets, no unsafe overlay. Portable ZIP contains EXE, README, licenses and checksum. Signing status explicitly documented (unsigned may trigger SmartScreen).
 
