@@ -30,7 +30,7 @@ pub(super) struct Editor {
     form: HWND,
     locale: Locale,
     config: MonitorConfig,
-    detected: Vec<MonitorInfo>,
+    detected: Option<Vec<MonitorInfo>>,
     keys: Vec<String>,
     editing: Option<String>,
 }
@@ -41,7 +41,7 @@ impl Editor {
             form,
             locale,
             config,
-            detected: Vec::new(),
+            detected: None,
             keys: Vec::new(),
             editing: None,
         }
@@ -56,7 +56,7 @@ impl Editor {
         self.rebuild();
     }
 
-    pub fn update(&mut self, monitors: Vec<MonitorInfo>) {
+    pub fn update(&mut self, monitors: Option<Vec<MonitorInfo>>) {
         if self.detected != monitors || self.keys.is_empty() {
             self.detected = monitors;
             self.rebuild();
@@ -93,7 +93,7 @@ impl Editor {
         use std::collections::BTreeMap;
         let t = |ru, en| local(&self.locale, ru, en);
         let mut options = BTreeMap::new();
-        for monitor in &self.detected {
+        for monitor in self.detected.iter().flatten() {
             let display = &monitor.display;
             if let Some(id) = &display.id {
                 let role = if display.primary {
@@ -118,7 +118,11 @@ impl Editor {
                 let code = id.chars().take(8).collect::<String>();
                 format!(
                     "{} · {code}",
-                    t("Отключённый монитор", "Disconnected monitor")
+                    if self.detected.is_some() {
+                        t("Отключённый монитор", "Disconnected monitor")
+                    } else {
+                        t("Сохранённый монитор", "Saved monitor")
+                    }
                 )
             });
         }
@@ -132,14 +136,22 @@ impl Editor {
         for (control, first, selected) in [
             (
                 SELECTED,
-                Some(t("Выберите монитор", "Choose a monitor")),
+                Some(if self.detected.is_none() {
+                    self.no_scan_label()
+                } else {
+                    t("Выберите монитор", "Choose a monitor")
+                }),
                 index(self.config.selected.as_ref()).map_or(0, |i| i + 1),
             ),
             (
                 TARGET,
-                self.keys
-                    .is_empty()
-                    .then_some(t("Нет доступных мониторов", "No identified monitors")),
+                self.keys.is_empty().then(|| {
+                    if self.detected.is_none() {
+                        self.no_scan_label()
+                    } else {
+                        t("Нет доступных мониторов", "No identified monitors")
+                    }
+                }),
                 index(self.editing.as_ref()).unwrap_or_default(),
             ),
         ] {
@@ -177,9 +189,18 @@ impl Editor {
         self.status();
     }
 
+    fn no_scan_label(&self) -> &'static str {
+        local(
+            &self.locale,
+            "Список мониторов ещё не получен",
+            "Monitor list not available yet",
+        )
+    }
+
     fn status(&self) {
         let t = |ru, en| local(&self.locale, ru, en);
         let label = match self.config.mode {
+            _ if self.detected.is_none() => self.no_scan_label(),
             MonitorMode::Primary => t(
                 "Виджет на основной панели задач",
                 "Widget on the primary taskbar",
@@ -196,6 +217,7 @@ impl Editor {
                 if self.config.selected.as_ref().is_some_and(|selected| {
                     self.detected
                         .iter()
+                        .flatten()
                         .any(|monitor| monitor.display.id.as_ref() == Some(selected))
                 }) =>
             {
@@ -212,6 +234,7 @@ impl Editor {
         let ambiguous = self
             .detected
             .iter()
+            .flatten()
             .filter(|monitor| monitor.display.id.is_none())
             .count();
         let text = if ambiguous > 0 {

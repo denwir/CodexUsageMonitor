@@ -276,6 +276,11 @@ pub(super) fn history_storage_status(
 ) -> &'static str {
     use crate::history::Status;
     match status {
+        Some(Status::ClearPending) => local(
+            locale,
+            "Очистка не удалась. Повторим автоматически.",
+            "Could not clear history. Will retry automatically.",
+        ),
         Some(Status::Cleared) => local(locale, "История очищена", "History cleared"),
         None | Some(Status::Unavailable) => local(
             locale,
@@ -334,7 +339,7 @@ impl Dialog {
         }
     }
 
-    pub fn update_monitors(&self, monitors: Vec<super::monitor_manager::MonitorInfo>) {
+    pub fn update_monitors(&self, monitors: Option<Vec<super::monitor_manager::MonitorInfo>>) {
         self.appearance.monitor_editor.borrow_mut().update(monitors);
     }
 
@@ -861,7 +866,7 @@ impl Dialog {
             )?);
             let dialog = Self { window, appearance };
             dialog.appearance.attach(hwnd)?;
-            dialog.update_monitors(Vec::new());
+            dialog.update_monitors(None);
             Ok(dialog)
         }
     }
@@ -1137,6 +1142,42 @@ mod tests {
     }
 
     #[test]
+    fn monitor_picker_distinguishes_first_scan_from_disconnected_selection() {
+        let mut config = Config::default();
+        config.ui.locale = Locale::English;
+        config.ui.monitors.mode = crate::config::MonitorMode::Selected;
+        config.ui.monitors.selected = Some("saved-id".into());
+        let tokens = Tokens::load().unwrap();
+        let dialog = Dialog::create(
+            HWND::default(),
+            &config,
+            None,
+            WindowState::default(),
+            &tokens,
+            tokens.themes.dark,
+            true,
+        )
+        .unwrap();
+        let label = || {
+            // SAFETY: Read the hidden test dialog's own static child on its UI thread.
+            unsafe {
+                let child = GetDlgItem(Some(dialog.appearance.form), monitor_editor::STATUS as i32)
+                    .unwrap();
+                let mut buf = vec![0; GetWindowTextLengthW(child) as usize + 1];
+                let len = GetWindowTextW(child, &mut buf) as usize;
+                String::from_utf16_lossy(&buf[..len])
+            }
+        };
+        assert_eq!(label(), "Monitor list not available yet");
+        dialog.update_monitors(Some(Vec::new()));
+        assert_eq!(label(), "Selected monitor unavailable. Use the tray icon.");
+        assert_eq!(
+            dialog.read(&config).unwrap().ui.monitors.selected,
+            config.ui.monitors.selected
+        );
+    }
+
+    #[test]
     fn history_dependency_and_storage_messages_are_distinct_in_both_languages() {
         use crate::history::Status;
         for locale in [Locale::Russian, Locale::English] {
@@ -1145,6 +1186,7 @@ mod tests {
             assert_ne!(enabled, disabled);
             assert!(enabled.contains("Usage Pace") && disabled.contains("Usage Pace"));
             let unavailable = history_storage_status(&locale, Some(Status::Unavailable), false);
+            assert_eq!(history_storage_status(&locale, None, false), unavailable);
             let collecting = history_storage_status(&locale, Some(Status::Ready), true);
             let cleared = history_storage_status(&locale, Some(Status::Cleared), false);
             assert_ne!(unavailable, collecting);

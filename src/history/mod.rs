@@ -27,6 +27,7 @@ pub(crate) enum Status {
     Saving,
     Ready,
     Unavailable,
+    ClearPending,
     Cleared,
 }
 
@@ -135,6 +136,21 @@ impl History {
         notifications: bool,
         notify: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_inner(path, config, notifications, RETRY, notify)
+    }
+
+    fn start_inner(
+        path: Option<PathBuf>,
+        config: HistoryConfig,
+        notifications: bool,
+        retry_interval: Duration,
+        notify: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        // The path is immutable for this process. Without one there is no
+        // possible clear target or persistent notification reservation. Let
+        // the caller use the storage-unavailable UI and legacy tray fallback.
+        let path = path
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No history database path"))?;
         let (events, incoming) = mpsc::sync_channel(16);
         let (control, settings) = watch::channel(Control {
             config,
@@ -162,11 +178,12 @@ impl History {
             .name("usage-history".into())
             .spawn(move || {
                 run(
-                    path.as_deref(),
+                    &path,
                     incoming,
                     settings,
                     (publish, analyze, deliver),
                     &key,
+                    retry_interval,
                     notify,
                 )
             })?;
@@ -231,13 +248,86 @@ impl Drop for History {
         self.control.send_modify(|current| current.stop = true);
         let _ = self.capture.events.try_send(Event::Wake);
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
 }
 
+// A zero-content sidecar lives outside SQLite so a locked DB cannot swallow a
+// deletion request. The worker is its only writer. A crash between DELETE and
+// unlink can only repeat an empty DELETE: no new samples pass this barrier.
+#[derive(Default)]
+struct ClearBarrier {
+    inspected: bool,
+    marked: bool,
+    committed: bool,
+    acknowledged: u64,
+}
+
+fn prepare_parent(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+impl ClearBarrier {
+    fn advance(
+        &mut self,
+        path: &Path,
+        request: u64,
+        store: &mut Option<Store>,
+    ) -> Result<bool, Status> {
+        if self.inspected && !self.marked && request == self.acknowledged {
+            return Ok(false);
+        }
+        let marker = path.with_extension("clear-pending");
+        if !self.inspected {
+            self.marked = marker.try_exists().map_err(|_| Status::Unavailable)?;
+            self.inspected = true;
+        }
+        if !self.marked {
+            if request == self.acknowledged {
+                return Ok(false);
+            }
+            prepare_parent(&marker).map_err(|_| Status::Unavailable)?;
+            std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(&marker)
+                .and_then(|file| file.sync_all())
+                .map_err(|_| Status::Unavailable)?;
+            self.marked = true;
+        }
+        if !self.committed {
+            let db = match store {
+                Some(db) => db,
+                None => store.insert(Store::open(path).map_err(|_| Status::ClearPending)?),
+            };
+            // Keep a healthy connection on SQLITE_BUSY, but retry opening on
+            // other errors (for example after a database is restored).
+            if let Err(error) = db.clear() {
+                if !matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) {
+                    *store = None;
+                }
+                return Err(Status::ClearPending);
+            }
+            self.committed = true;
+        }
+        std::fs::remove_file(&marker).map_err(|_| Status::ClearPending)?;
+        self.marked = false;
+        self.committed = false;
+        self.acknowledged = request;
+        Ok(true)
+    }
+}
+
 fn run(
-    path: Option<&Path>,
+    path: &Path,
     incoming: Receiver<Event>,
     settings: watch::Receiver<Control>,
     outputs: (
@@ -246,34 +336,57 @@ fn run(
         SyncSender<Delivery>,
     ),
     key: &OnceLock<[u8; 32]>,
+    retry_interval: Duration,
     notify: impl Fn(),
 ) {
     let (status, analysis, deliver) = outputs;
     let mut store = None;
-    let mut cleared = 0;
+    let mut barrier = ClearBarrier::default();
     let mut last_attempt = None::<Instant>;
-    let mut last_prune = None::<Instant>;
+    let mut usage_prune = None::<(u8, Instant)>;
+    let mut notice_prune = None::<Instant>;
     let mut previous: Option<Seen> = None;
     let mut interrupted = false;
     let mut event = Event::Wake;
     loop {
         let control = *settings.borrow();
-        let clear = cleared != control.clear;
+        let clear = match barrier.advance(path, control.clear, &mut store) {
+            Ok(cleared) => cleared,
+            Err(pending) => {
+                let changed = status.send_if_modified(|current| {
+                    let changed = *current != pending;
+                    *current = pending;
+                    changed
+                });
+                let invalidated = analysis.send_replace(None).is_some();
+                if changed || invalidated {
+                    notify();
+                }
+                // Do not dequeue or persist inputs across an uncommitted clear.
+                // Keep the current input and bounded channel intact; accepted
+                // inputs are processed in order and re-check their generation.
+                // Shutdown wakes this wait without consuming the durable intent.
+                if settings.borrow().stop {
+                    break;
+                }
+                thread::park_timeout(retry_interval);
+                continue;
+            }
+        };
+        if clear {
+            previous = None;
+            interrupted = true;
+        }
         let now = Instant::now();
-        let retry = last_attempt.is_none_or(|attempt| now.duration_since(attempt) >= RETRY);
+        let retry =
+            last_attempt.is_none_or(|attempt| now.duration_since(attempt) >= retry_interval);
         let mut analysis_changed = false;
         let mut delivery_ready = false;
         let next = if control.config.enabled || control.notifications || clear {
             let result = (|| -> Result<(), ()> {
-                let path = path.ok_or(())?;
                 if store.is_none() && (retry || clear) {
                     last_attempt = Some(now);
-                    if let Some(parent) = path
-                        .parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                    {
-                        std::fs::create_dir_all(parent).map_err(|_| ())?;
-                    }
+                    prepare_parent(path).map_err(|_| ())?;
                     store = Some(Store::open(path).map_err(|_| ())?);
                 }
                 let db = store.as_mut().ok_or(())?;
@@ -282,20 +395,24 @@ fn run(
                         sqlite::load_key(&path.with_extension("key")).map_err(|_| ())?;
                     let _ = key.set(scope_key);
                 }
-                if clear {
-                    db.clear().map_err(|_| ())?;
-                    previous = None;
+                let days = control.config.retention_days;
+                if control.config.enabled
+                    && usage_prune.is_none_or(|(last_days, at)| {
+                        days < last_days || now.duration_since(at) >= DAY
+                    })
+                {
+                    db.prune(SystemTime::now(), days).map_err(|_| ())?;
+                    usage_prune = Some((days, now));
+                } else if control.config.enabled
+                    && let Some((last_days, _)) = &mut usage_prune
+                {
+                    *last_days = days;
                 }
-                if last_prune.is_none_or(|pruned| now.duration_since(pruned) >= DAY) {
-                    let utc = SystemTime::now();
-                    if control.config.enabled {
-                        db.prune(utc, control.config.retention_days)
-                            .map_err(|_| ())?;
-                    }
-                    if control.notifications {
-                        db.prune_notifications(utc).map_err(|_| ())?;
-                    }
-                    last_prune = Some(now);
+                if control.notifications
+                    && notice_prune.is_none_or(|at| now.duration_since(at) >= DAY)
+                {
+                    db.prune_notifications(SystemTime::now()).map_err(|_| ())?;
+                    notice_prune = Some(now);
                 }
                 if control.notifications
                     && let Event::Reserve(ref delivery) = event
@@ -387,7 +504,7 @@ fn run(
         };
         if matches!(
             next,
-            Status::Cleared | Status::Disabled | Status::Unavailable
+            Status::Cleared | Status::Disabled | Status::Unavailable | Status::ClearPending
         ) && analysis.borrow().is_some()
         {
             analysis.send_replace(None);
@@ -407,14 +524,13 @@ fn run(
         if status_changed || analysis_changed || delivery_ready {
             notify();
         }
-        cleared = control.clear;
         event = if control.stop {
             match incoming.try_recv() {
                 Ok(event) => event,
                 Err(_) => break,
             }
         } else {
-            match incoming.recv_timeout(RETRY) {
+            match incoming.recv_timeout(retry_interval) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => Event::Wake,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -511,6 +627,21 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     #[test]
+    fn no_history_path_never_creates_a_worker_or_clear_queue() {
+        // The tray starts even without LOCALAPPDATA or a portable config path.
+        for portable in [false, true] {
+            for enabled in [false, true] {
+                let config = HistoryConfig {
+                    enabled,
+                    ..HistoryConfig::default()
+                };
+                let result = History::start(path(None, None, portable), config, true, || {});
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::NotFound));
+            }
+        }
+    }
+
+    #[test]
     fn disabled_history_preserves_existing_rows_and_can_be_cleared() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("history.sqlite3");
@@ -540,18 +671,235 @@ mod tests {
                 .unwrap()
         };
         let (notify, updates) = mpsc::channel();
-        let history = History::start(Some(path.clone()), config, false, move || {
-            let _ = notify.send(());
-        })
+        let history = History::start_inner(
+            Some(path.clone()),
+            config,
+            false,
+            Duration::from_millis(150),
+            move || {
+                let _ = notify.send(());
+            },
+        )
         .unwrap();
         assert!(history.capture.generation().is_none());
         assert_eq!(count(), 1);
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
         history.clear();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(history.status() == Status::ClearPending);
+        assert_eq!(count(), 1);
+        lock.execute_batch("ROLLBACK").unwrap();
+        // No second user command or provider event; the worker retries by itself.
         updates.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(history.status() == Status::Cleared);
         assert!(history.capture.generation().is_none());
         drop(history);
         assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn busy_clear_survives_worker_restart_while_disabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        drop(Store::open(&path).unwrap());
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("INSERT INTO usage_samples(recorded_at,scope_id,window_type,window_minutes,remaining_percent,reset_at) VALUES(unixepoch(),'old','5H',300,50,unixepoch()+3600); BEGIN IMMEDIATE").unwrap();
+        let start = || {
+            let (send, recv) = mpsc::channel();
+            let history = History::start_inner(
+                Some(path.clone()),
+                HistoryConfig {
+                    enabled: false,
+                    ..HistoryConfig::default()
+                },
+                false,
+                Duration::from_millis(300),
+                move || {
+                    let _ = send.send(());
+                },
+            )
+            .unwrap();
+            (history, recv)
+        };
+        let (one, before) = start();
+        one.clear();
+        before.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(one.status() == Status::ClearPending);
+        drop(one);
+        let marker = path.with_extension("clear-pending");
+        assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+        let (two, after) = start();
+        after.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(two.status() == Status::ClearPending);
+        lock.execute_batch("ROLLBACK").unwrap();
+        after.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(two.status() == Status::Cleared);
+        assert!(!marker.exists());
+        assert_eq!(
+            lock.query_row("SELECT COUNT(*) FROM usage_samples", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn busy_clear_preserves_accepted_post_clear_sample_and_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        let (send, updates) = mpsc::channel();
+        let history = History::start_inner(
+            Some(path.clone()),
+            HistoryConfig::default(),
+            true,
+            Duration::from_millis(500),
+            move || {
+                let _ = send.send(());
+            },
+        )
+        .unwrap();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("INSERT INTO usage_samples(recorded_at,scope_id,window_type,window_minutes,remaining_percent,reset_at) VALUES(unixepoch(),'old','5H',300,50,unixepoch()+3600); BEGIN IMMEDIATE").unwrap();
+        let old_generation = history.capture.generation().unwrap();
+        history.clear();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(history.status() == Status::ClearPending);
+        let observed = TimeSample {
+            monotonic: Instant::now(),
+            utc: SystemTime::now(),
+        };
+        for (generation, scope) in [
+            (old_generation, "stale"),
+            (history.capture.generation().unwrap(), "new"),
+        ] {
+            history.capture.record(
+                generation,
+                observed,
+                UsageSnapshot {
+                    short: Some(crate::domain::usage::LimitWindow {
+                        remaining: crate::domain::usage::RemainingPercent::new(80.0).unwrap(),
+                        reset_at_utc: Some(observed.utc + Duration::from_secs(3600)),
+                    }),
+                    long: None,
+                    observed_at_utc: observed.utc,
+                    source: "synthetic",
+                    account_scope: None,
+                },
+                scope.to_owned(),
+                None,
+            );
+        }
+        history.reserve(Delivery {
+            notice: Notice {
+                event: crate::domain::notifications::Event::ConnectionRestored,
+                window: None,
+                reset: None,
+                remaining: None,
+            },
+            scope: "new".into(),
+            at: observed.utc,
+            observation: None,
+        });
+        lock.execute_batch("ROLLBACK").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while history.take_deliveries().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "accepted reservation was discarded during backoff"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rows: Vec<_> = lock
+            .prepare("SELECT scope_id,connected FROM usage_samples")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![("new".to_owned(), false)]);
+    }
+
+    #[test]
+    fn committed_clear_is_not_replayed_after_a_key_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        drop(Store::open(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let seed = || {
+            db.execute_batch("INSERT INTO usage_samples(recorded_at,scope_id,window_type,window_minutes,remaining_percent,reset_at) VALUES(unixepoch(),'scope','5H',300,50,unixepoch()+3600)").unwrap()
+        };
+        let count = || {
+            db.query_row("SELECT count(*) FROM usage_samples", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        seed();
+        std::fs::write(path.with_extension("key"), b"invalid").unwrap();
+        let (notify, updates) = mpsc::channel();
+        let history = History::start_inner(
+            Some(path.clone()),
+            HistoryConfig::default(),
+            false,
+            Duration::from_millis(100),
+            move || {
+                let _ = notify.send(());
+            },
+        )
+        .unwrap();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(history.status() == Status::Unavailable);
+        history.clear();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count() != 0 {
+            assert!(Instant::now() < deadline, "key failure blocked deletion");
+            thread::sleep(Duration::from_millis(10));
+        }
+        seed();
+        std::fs::write(path.with_extension("key"), [0; 32]).unwrap();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(history.status() == Status::Ready);
+        assert_eq!(count(), 1);
+    }
+
+    #[test]
+    fn reducing_retention_prunes_without_waiting_a_day() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite3");
+        drop(Store::open(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("INSERT INTO usage_samples(recorded_at,scope_id,window_type,window_minutes,remaining_percent,reset_at) VALUES(unixepoch()-864000,'scope','5H',300,50,unixepoch())").unwrap();
+        let count = || {
+            db.query_row("SELECT count(*) FROM usage_samples", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let (notify, updates) = mpsc::channel();
+        let config = HistoryConfig::default();
+        let history = History::start(Some(path), config, false, move || {
+            let _ = notify.send(());
+        })
+        .unwrap();
+        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(count(), 1);
+        history.configure(
+            HistoryConfig {
+                retention_days: 7,
+                ..config
+            },
+            false,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "retention change was not applied"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

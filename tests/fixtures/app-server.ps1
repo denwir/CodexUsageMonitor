@@ -36,7 +36,7 @@ while ($null -ne ($line = [Console]::ReadLine())) {
             $result = @{
                 account = @{ type = 'chatgpt'; email = "$name@example.invalid"; planType = 'plus' }
             }
-            if ($mode -eq 'history') { $result.workspaceRouting = @{ chatgptAccountId = 'synthetic-workspace' } }
+            if ($mode -in 'history', 'mismatch') { $result.workspaceRouting = @{ chatgptAccountId = 'synthetic-workspace' } }
             Send-Frame @{ id = $request.id; result = $result }
         }
         'account/rateLimits/read' {
@@ -60,6 +60,9 @@ while ($null -ne ($line = [Console]::ReadLine())) {
                 primary = @{ windowDurationMins = 300; usedPercent = 27 }
                 secondary = @{ windowDurationMins = 10080; usedPercent = 44 }
             } }
+            if ($mode -eq 'mismatch') {
+                $result.accountId = if ($accountReads -eq 1) { 'synthetic-workspace' } else { 'other-workspace' }
+            }
             if ($mode -eq 'history') {
                 $result.accountId = 'synthetic-workspace'
                 $result.rateLimits.primary.resetsAt = 4102449800

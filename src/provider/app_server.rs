@@ -408,6 +408,7 @@ impl<C: Clock, F: FnMut() -> Result<Session, ProviderError>> WorkerLoop<C, F> {
         update.plan = account.display_plan();
         let account = account_key.insert(account);
         let limits = active.wire.request("account/rateLimits/read", None).await?;
+        account.check_workspace(&limits)?;
         let observed = clock.now();
         let snapshot = protocol::normalize(&limits, observed.utc)?;
         #[cfg(windows)]
@@ -821,6 +822,7 @@ mod windows_tests {
         for (mode, error) in [
             ("switch", ProviderError::Server(-32603)),
             ("notify-switch", ProviderError::AccountChanged),
+            ("mismatch", ProviderError::AccountChanged),
         ] {
             let mut worker = start(move || fixture(mode, None));
             let online = status(&mut worker, Connection::Online).await;

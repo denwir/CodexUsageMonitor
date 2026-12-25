@@ -48,6 +48,7 @@ pub(super) struct Manager {
     next_scan: Instant,
     next_topology: Instant,
     recovery_scans: u8,
+    has_scan: bool,
     displays: Vec<MonitorScan>,
     overlays: BTreeMap<String, Overlay>,
 }
@@ -64,6 +65,7 @@ impl Manager {
             next_scan: now,
             next_topology: now,
             recovery_scans: 0,
+            has_scan: false,
             displays: Vec::new(),
             overlays: BTreeMap::new(),
         })
@@ -75,6 +77,7 @@ impl Manager {
         self.next_topology = self.next_scan;
         self.recovery_scans = 0;
         self.displays.clear();
+        self.has_scan = false;
         for overlay in self.overlays.values_mut() {
             overlay.invalidate();
         }
@@ -184,19 +187,22 @@ impl Manager {
                             self.overlays.insert(item.display.source.clone(), overlay);
                         }
                     }
-                    changed = !scan
-                        .displays
-                        .iter()
-                        .map(info)
-                        .eq(self.displays.iter().map(info));
+                    changed = !self.has_scan
+                        || !scan
+                            .displays
+                            .iter()
+                            .map(info)
+                            .eq(self.displays.iter().map(info));
                     self.displays = scan.displays;
+                    self.has_scan = true;
                 } else {
                     self.next_scan = self.next_scan.min(now + DEBOUNCE);
                 }
             }
             Err(TryRecvError::Disconnected) => {
                 self.overlays.clear();
-                return false;
+                self.displays.clear();
+                return std::mem::take(&mut self.has_scan);
             }
             Err(TryRecvError::Empty) => (),
         }
@@ -240,8 +246,9 @@ impl Manager {
         }
     }
 
-    pub fn monitors(&self) -> Vec<MonitorInfo> {
-        self.displays.iter().map(info).collect()
+    pub fn monitors(&self) -> Option<Vec<MonitorInfo>> {
+        self.has_scan
+            .then(|| self.displays.iter().map(info).collect())
     }
 
     pub fn hover_anchor(&self, popup_open: bool) -> Option<Rect> {

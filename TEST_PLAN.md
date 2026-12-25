@@ -11,6 +11,11 @@
 - Dashboard mode migration and DPI-dependent fallback, Smart Insights precedence, independently available budget fields, and Direct2D output for each mode in the light and dark palettes.
 - Monitor mode migration, field-level inheritance, missing and conflicting display identities, and secondary taskbar bounds at negative screen coordinates.
 ## Manual Windows matrix
+
+- Use a disposable profile: decline recovery of an invalid TOML, confirm history stays off and the original is unchanged; explicitly reset and confirm the backup and normal defaults.
+- With Explorer focused, trigger a layout change and delay a new geometry scan. Right-click must return to Explorer once the verified hit area's deadline expires, even if the image is still shown. Verify recovery after a fresh scan.
+- Switch Auto → Tray → Auto. In closed Tray, verify no widget timer or taskbar scan thread; open Settings and check monitor names and DPI, close and confirm discovery stops. Exercise Explorer restart, tray menu and both Dashboard entry points. Measure CPU/WS separately from this functional check.
+
 - Windows 11 current installed build and at least one other supported build if available; record exact builds. Test 100/125/150/200% DPI, mixed monitors, light/dark/high contrast.
 - Center and left taskbar alignment, many apps, search/task view, tray expansion, autohide, fullscreen, Explorer restart, sleep/resume, display disconnect. Detect occupied bounds, verify the overlay hides on collision, and verify pointer input still reaches the taskbar during reflow.
 - On two physical monitors at different DPI, exercise Primary, Selected, All and Custom, then switch the primary display, disconnect the selected monitor and reconnect it. Verify safe fallback on a secondary monitor without a verified taskbar. Open one Dashboard from each widget and the tray. Check the rectangle, DPI, theme and monitor-scoped context menu actions.

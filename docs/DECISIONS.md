@@ -1,5 +1,9 @@
 # Решения
 
+## Аудит: границы доверия
+
+Первый запуск без файла сохраняет прежние значения по умолчанию. Повреждённая конфигурация не считается первым запуском. Только успешный сброс с резервной копией разрешает вернуться к штатным настройкам. Для истории подтверждается результат DELETE, а не всего цикла обслуживания. Неполные ответы старых CLI остаются допустимыми, но два разных явных workspace ID нельзя объединять. Срок для мышиного ввода ограничен последней подтверждённой геометрией, а не временем перерисовки.
+
 ## Smart Monitor: история и черновик настроек
 
 Прогноз, Usage Pace и мини-графики зависят от истории. При выключении истории в черновике их флажки становятся недоступными для редактирования, но значения сохраняются. Очистка истории остаётся отдельной командой с подтверждением, сообщение о результате не скрывается отключённым сбором.
@@ -387,3 +391,7 @@ M4 остаётся опциональным. Единственный канд�
 ### D05 — Минимальные зависимости для M1
 
 Кандидаты для типизированного чтения конфига — `serde` с derive и `toml`. Для времени, доменных типов и mock начать со стандартной библиотеки. `serde_json` и выбор реализации асинхронного stdio относятся к M2, `windows` с минимальными Win32 features — к M3. Версии и совместимость MSVC фиксируются после разрешения зависимостей через `Cargo.lock`. [serde](https://docs.rs/serde/latest/serde/) · [toml](https://docs.rs/toml/latest/toml/) · [windows-rs](https://github.com/microsoft/windows-rs)
+
+- While an explicit clear waits, preserve accepted events in the existing bounded queue and do not write samples before deletion. Persist only the empty marker, not queued samples. Keep stale hit targets fail-closed, for new clicks. An already captured press released over the same live target after expiry opens the global tray menu, not a widget menu at a stale coordinate. Retry release verification read-only only for the same draft, commit and workflow run; never delete existing releases automatically.
+
+- An unresolved database path is permanent for the running process. Do not start a history worker or accept clear requests in this case. The existing storage-unavailable UI and legacy threshold notifications remain available. An actual database path with a pending deletion still uses the durable clear barrier.

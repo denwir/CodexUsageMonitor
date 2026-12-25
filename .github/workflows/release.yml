@@ -11,7 +11,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 0
+      - name: Require a commit from main
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - name: Test draft verification without publishing
+        run: bash tests/verify-draft.sh
       - name: Validate release version
         run: python3 scripts/check-release-version.py "$GITHUB_REF_NAME"
   audit:
@@ -21,17 +27,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - run: cargo +1.100.1 install cargo-audit --version 0.23.0 --locked
       - run: cargo +1.100.1 audit
   build:
     needs: validate
+    outputs:
+      archive_sha256: ${{ steps.digest.outputs.sha256 }}
     name: Windows x64 Release
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Setup Rust
         run: |
@@ -52,6 +62,12 @@ jobs:
       - name: Validate version and package
         shell: pwsh
         run: ./scripts/package-release.ps1 -Tag $env:GITHUB_REF_NAME -Executable ./target/release/codex-usage-monitor.exe -OutputDirectory ./dist
+      - name: Record independent build digest
+        id: digest
+        shell: pwsh
+        run: |
+          $path = "dist/CodexUsageMonitor-$env:GITHUB_REF_NAME-windows-x64.zip"
+          "sha256=$((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-package
@@ -69,15 +85,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-package
-      - name: Verify archive checksum
-        run: sha256sum --check "CodexUsageMonitor-$GITHUB_REF_NAME-windows-x64.zip.sha256"
-      - name: Create draft release
+      - name: Verify build digest and checksum sidecar
+        env:
+          EXPECTED: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          archive="CodexUsageMonitor-$GITHUB_REF_NAME-windows-x64.zip"
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$EXPECTED" "$archive" | sha256sum --check --strict
+          printf '%s  %s\n' "$EXPECTED" "$archive" | cmp - "$archive.sha256"
+      - name: Create and independently verify draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" CodexUsageMonitor-*.zip CodexUsageMonitor-*.zip.sha256 --verify-tag --notes-file docs/RELEASE_NOTES.md --title "Codex Usage Monitor $GITHUB_REF_NAME" --draft
+        run: bash scripts/verify-draft.sh
