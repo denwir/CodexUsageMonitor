@@ -86,6 +86,7 @@ const TRAY_UNAVAILABLE: u32 = WM_APP + 11;
 const CLEAR_HISTORY: u32 = WM_APP + 12;
 const HISTORY_CHANGED: u32 = WM_APP + 13;
 const SAVE_READY: u32 = WM_APP + 14;
+const STARTUP_STATUS_READY: u32 = WM_APP + 15;
 const TRAY_WARNING_ATTEMPTS: u8 = 10;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY; // ShellAPI.h macro
 const OPEN: usize = 1001;
@@ -381,11 +382,14 @@ pub fn run_tray(
             popup_anchor: None,
             settings_placement: settings::Placement::load(config_path.as_deref()),
             config_path,
+            portable,
             config,
             dialog: None,
             surface: None,
             mouse_menu: mouse_menu::MouseMenu::install(),
             pending: None,
+            startup_check: None,
+            startup_recheck: false,
             close_after_save: false,
             crossings: Crossings::default(),
             smart_alerts: SmartAlerts::default(),
@@ -407,6 +411,9 @@ pub fn run_tray(
         let _ = KillTimer(Some(hwnd), WIDGET_TIMER);
         if let Some(save) = app.borrow_mut().pending.take() {
             let _ = save.worker.join();
+        }
+        if let Some(check) = app.borrow_mut().startup_check.take() {
+            let _ = check.worker.join();
         }
         // Keep the mutex until the icon, state and window have all been destroyed.
         drop(_attachment);
@@ -456,13 +463,19 @@ unsafe fn message_loop(hwnd: HWND, state: &RefCell<App>) -> Result<()> {
                         continue;
                     }
                     SAVE_SETTINGS => {
-                        state.borrow_mut().start_save(message.wParam.0 != 0);
+                        state
+                            .borrow_mut()
+                            .start_save(message.wParam.0 == 1, message.wParam.0 == 2);
                         continue;
                     }
                     CLOSE_SETTINGS => {
                         state
                             .borrow_mut()
                             .settings_close_action(message.wParam.0, message.lParam.0 as usize);
+                        continue;
+                    }
+                    STARTUP_STATUS_READY => {
+                        state.borrow_mut().finish_startup_check();
                         continue;
                     }
                     SAVE_READY => {
@@ -598,12 +611,15 @@ struct App {
     hover: Hover,
     popup_anchor: Option<Rect>,
     config_path: Option<PathBuf>,
+    portable: bool,
     config: Config,
     dialog: Option<settings::Dialog>,
     surface: Option<menu::Surface>,
     mouse_menu: Option<mouse_menu::MouseMenu>,
     settings_placement: settings::Placement,
     pending: Option<PendingSave>,
+    startup_check: Option<StartupCheck>,
+    startup_recheck: bool,
     close_after_save: bool,
     crossings: Crossings,
     smart_alerts: SmartAlerts,
@@ -615,6 +631,11 @@ struct App {
 struct PendingSave {
     worker: thread::JoinHandle<()>,
     result: mpsc::Receiver<std::result::Result<Config, String>>,
+}
+
+struct StartupCheck {
+    worker: thread::JoinHandle<()>,
+    result: mpsc::Receiver<autostart::Status>,
 }
 
 impl App {
@@ -667,6 +688,7 @@ impl App {
                     if self.tray_retry.is_some() {
                         self.try_register_tray();
                     }
+                    self.finish_startup_check();
                     self.sync_usage();
                     self.refresh_if_due();
                     if self.showing {
@@ -1216,6 +1238,7 @@ impl App {
                 self.hide();
                 if let Some(dialog) = &self.dialog {
                     dialog.show();
+                    self.refresh_startup_status();
                 } else {
                     self.open_settings();
                 }
@@ -1432,6 +1455,7 @@ impl App {
             Ok(dialog) => {
                 dialog.set_history_message(self.history_settings_label());
                 self.dialog = Some(dialog);
+                self.refresh_startup_status();
                 if self.config.ui.mode == Mode::Tray {
                     self.configure_widget();
                     if let Some(monitors) = &mut self.monitors {
@@ -1447,7 +1471,74 @@ impl App {
         }
     }
 
-    fn start_save(&mut self, close: bool) {
+    fn refresh_startup_status(&mut self) {
+        let Some(dialog) = &self.dialog else { return };
+        if self.startup_check.is_some() {
+            self.startup_recheck = true;
+            return;
+        }
+        dialog.set_startup_message(local(
+            &self.locale,
+            "Проверяем ярлык автозагрузки…",
+            "Checking Startup shortcut…",
+        ));
+        let path = self.config_path.clone();
+        let portable = self.portable;
+        let owner = self.hwnd.0 as isize;
+        let (send, result) = mpsc::sync_channel(1);
+        // One on-demand worker, no file or registry I/O in the window procedure.
+        match thread::Builder::new()
+            .name("startup-status".into())
+            .spawn(move || {
+                let status = catch_unwind(AssertUnwindSafe(|| {
+                    // SAFETY: Shell shortcut inspection uses this worker's own STA.
+                    if unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_err() {
+                        return autostart::Status::unknown();
+                    }
+                    let _apartment = Apartment;
+                    autostart::status(path.as_deref(), portable)
+                }))
+                .unwrap_or_else(|_| autostart::Status::unknown());
+                if send.send(status).is_ok() {
+                    // SAFETY: The worker is joined before destroying its owner.
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(owner as *mut _)),
+                            STARTUP_STATUS_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }) {
+            Ok(worker) => self.startup_check = Some(StartupCheck { worker, result }),
+            Err(_) => {
+                dialog.set_startup_message(autostart::Status::unknown().message(&self.locale))
+            }
+        }
+    }
+
+    fn finish_startup_check(&mut self) {
+        let status = match self
+            .startup_check
+            .as_ref()
+            .map(|check| check.result.try_recv())
+        {
+            Some(Ok(status)) => status,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => autostart::Status::unknown(),
+            _ => return,
+        };
+        if let Some(check) = self.startup_check.take() {
+            let _ = check.worker.join();
+        }
+        if std::mem::take(&mut self.startup_recheck) {
+            self.refresh_startup_status();
+        } else if let Some(dialog) = &self.dialog {
+            dialog.set_startup_message(status.message(&self.locale));
+        }
+    }
+
+    fn start_save(&mut self, close: bool, sync_startup: bool) {
         if self.pending.is_some() {
             return;
         }
@@ -1467,17 +1558,21 @@ impl App {
                 return;
             }
         };
-        if next == self.config {
+        if next == self.config && !sync_startup {
             if close {
                 self.close_settings();
             }
             return;
         }
-        self.queue_save(next);
+        self.queue_settings_save(next, sync_startup);
         self.close_after_save = close && self.pending.is_some();
     }
 
     fn queue_save(&mut self, next: Config) {
+        self.queue_settings_save(next, false);
+    }
+
+    fn queue_settings_save(&mut self, next: Config, sync_startup: bool) {
         // SAFETY: The dialog and timer belong to the UI thread. The worker owns its data
         // and performs file and shortcut operations without touching any native controls.
         unsafe {
@@ -1488,6 +1583,7 @@ impl App {
         }
         let previous = self.config.clone();
         let path = self.config_path.clone();
+        let portable = self.portable;
         let owner = self.hwnd.0 as isize;
         let (publish, result) = mpsc::sync_channel(1);
         let save = thread::Builder::new()
@@ -1496,7 +1592,7 @@ impl App {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     let path =
                         path.ok_or_else(|| "No configuration path is available".to_owned())?;
-                    persist_settings(&path, &previous, &next)?;
+                    persist_settings(&path, &previous, &next, portable, sync_startup)?;
                     Ok(next)
                 }))
                 .unwrap_or_else(|_| Err("Settings save failed".into()));
@@ -1565,6 +1661,7 @@ impl App {
             }
             Err(error) => self.settings_error(&error),
         }
+        self.refresh_startup_status();
     }
 
     fn apply_settings(&mut self, config: Config) {
@@ -1690,7 +1787,7 @@ impl App {
             )
         };
         match answer {
-            IDYES => self.start_save(true),
+            IDYES => self.start_save(true, false),
             IDNO => self.close_settings(),
             _ => {}
         }
@@ -1957,19 +2054,21 @@ fn persist_settings(
     path: &Path,
     previous: &Config,
     next: &Config,
+    portable: bool,
+    sync_startup: bool,
 ) -> std::result::Result<(), String> {
     let staged = next
         .stage(path, previous)
         .map_err(|error| error.to_string())?;
-    if previous.general.autostart == next.general.autostart {
+    if !sync_startup && previous.general.autostart == next.general.autostart {
         return staged.commit(path).map_err(|error| error.to_string());
     }
     // SAFETY: This worker owns a single-threaded COM apartment for shell shortcut operations.
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED).map_err(|error| error.to_string())? };
     let _apartment = Apartment;
-    let previous_startup = autostart::set_enabled(path, next.general.autostart)?;
+    let startup = autostart::set_enabled(path, portable, next.general.autostart)?;
     if let Err(error) = staged.commit(path) {
-        return match autostart::set_enabled(path, previous_startup) {
+        return match startup.rollback() {
             Ok(_) => Err(error.to_string()),
             Err(rollback) => Err(format!(
                 "{error}; Startup shortcut rollback failed: {rollback}"

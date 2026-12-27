@@ -10,7 +10,11 @@
 - Chart extrema and gaps after thinning, compact fallback at high DPI, notification restart deduplication, two forecast confirmations, cooldown, connection recovery and quiet hours crossing midnight.
 - Dashboard mode migration and DPI-dependent fallback, Smart Insights precedence, independently available budget fields, and Direct2D output for each mode in the light and dark palettes.
 - Monitor mode migration, field-level inheritance, missing and conflicting display identities, and secondary taskbar bounds at negative screen coordinates.
+- Autostart: current/absent/outdated/foreign shortcut, portable launch arguments, exact rollback, disabled and unknown Windows approval and elevation fixture decoding. No real Startup folder or registry writes in app tests.
+
 ## Manual Windows matrix
+
+- With an isolated Windows profile and mock provider, enable startup, sign out/in, verify one resident process with the selected profile and no persistent console. Delete/move the owned shortcut/EXE, verify status and explicit sync, disable Startup Apps in Windows and verify sync preserves OFF. Check portable history directory, turn off autostart and sign out/in to verify absence. Foreign shortcut and existing real profiles must remain untouched.
 
 - Use a disposable profile: decline recovery of an invalid TOML, confirm history stays off and the original is unchanged; explicitly reset and confirm the backup and normal defaults.
 - With Explorer focused, trigger a layout change and delay a new geometry scan. Right-click must return to Explorer once the verified hit area's deadline expires, even if the image is still shown. Verify recovery after a fresh scan.
