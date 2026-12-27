@@ -8,7 +8,7 @@ use windows::Win32::Foundation::{HWND, POINT};
 
 use super::{
     monitors::Display,
-    taskbar::{Hook, MonitorScan, ScanRequest, Scanner},
+    taskbar::{Hook, MonitorScan, ScanRequest, Scanner, trace},
     widget::{Details, Overlay},
 };
 use crate::{
@@ -17,6 +17,7 @@ use crate::{
         state::Connection,
         usage::{LimitBand, RemainingPercent},
     },
+    taskbar_visibility::accept_snapshot,
     ui::{Rect, ResolvedTheme, Tokens},
 };
 
@@ -131,15 +132,15 @@ impl Manager {
             Ok(mut scan) => {
                 self.pending = false;
                 if scan.generation == self.generation {
-                    // Focus changes don't alter the measured layout. Validate the current
-                    // shell state before accepting a result that crossed a focus change.
+                    // A changed shell gate may invalidate the measured layout.
+                    // Never publish a snapshot crossing that transition.
                     for item in &mut scan.displays {
-                        if item
-                            .geometry
-                            .as_ref()
-                            .is_some_and(|geometry| !geometry.can_show())
-                        {
-                            item.geometry = None;
+                        if let Some(geometry) = &mut item.geometry {
+                            let gate = geometry.live_gate();
+                            if !accept_snapshot(geometry.gate, gate) {
+                                trace("discard-cross-focus-snapshot");
+                                item.geometry = None;
+                            }
                         }
                     }
                     self.overlays.retain(|source, _| {
