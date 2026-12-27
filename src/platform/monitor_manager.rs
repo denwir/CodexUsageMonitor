@@ -25,7 +25,12 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 const GEOMETRY_INTERVAL: Duration = Duration::from_millis(600);
 const TOPOLOGY_INTERVAL: Duration = Duration::from_secs(15);
 const RECOVERY_INTERVAL: Duration = Duration::from_millis(60);
-const MAX_RECOVERY_SCANS: u8 = 3;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
+
+fn recovery_scan(now: Instant, until: Instant) -> Option<Instant> {
+    let next = now + RECOVERY_INTERVAL;
+    (next < until).then_some(next)
+}
 
 pub(super) struct WidgetFrame {
     pub appearance: ResolvedTheme,
@@ -48,7 +53,7 @@ pub(super) struct Manager {
     generation: u64,
     next_scan: Instant,
     next_topology: Instant,
-    recovery_scans: u8,
+    recover_until: Option<Instant>,
     has_scan: bool,
     displays: Vec<MonitorScan>,
     overlays: BTreeMap<String, Overlay>,
@@ -65,7 +70,7 @@ impl Manager {
             generation: 0,
             next_scan: now,
             next_topology: now,
-            recovery_scans: 0,
+            recover_until: None,
             has_scan: false,
             displays: Vec::new(),
             overlays: BTreeMap::new(),
@@ -76,7 +81,7 @@ impl Manager {
         self.generation = self.generation.wrapping_add(1);
         self.next_scan = Instant::now() + DEBOUNCE;
         self.next_topology = self.next_scan;
-        self.recovery_scans = 0;
+        self.recover_until = None;
         self.displays.clear();
         self.has_scan = false;
         for overlay in self.overlays.values_mut() {
@@ -84,7 +89,7 @@ impl Manager {
         }
     }
 
-    pub fn taskbar_changed(&mut self, handle: usize, moved_child: HWND) {
+    pub fn taskbar_changed(&mut self, handle: usize, moved_child: HWND, reordered: bool) {
         for item in &self.displays {
             if item
                 .geometry
@@ -94,21 +99,27 @@ impl Manager {
             {
                 // Native child movement outside a verified footprint cannot obscure it.
                 // Periodic UI Automation scans still reconcile the full taskbar layout.
-                if overlay.child_moved_outside(moved_child) {
+                if !reordered && overlay.child_moved_outside(moved_child) {
                     return;
                 }
-                overlay.taskbar_changed();
+                overlay.taskbar_changed(reordered);
             }
         }
-        self.generation = self.generation.wrapping_add(1);
-        self.next_scan = self.next_scan.min(Instant::now() + DEBOUNCE);
+        if !reordered {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        let delay = if reordered { Duration::ZERO } else { DEBOUNCE };
+        self.next_scan = self.next_scan.min(Instant::now() + delay);
     }
 
     pub fn foreground_changed(&mut self) {
+        let now = Instant::now();
         for overlay in self.overlays.values_mut() {
             overlay.foreground_changed();
         }
-        self.next_scan = self.next_scan.min(Instant::now() + DEBOUNCE);
+        // Explorer can take several seconds to expose its taskbar after Start closes.
+        self.recover_until = Some(now + RECOVERY_WINDOW);
+        self.next_scan = now;
     }
 
     pub fn configure(&mut self, ui: &UiConfig) {
@@ -143,10 +154,13 @@ impl Manager {
                             }
                         }
                     }
-                    self.overlays.retain(|source, _| {
+                    self.overlays.retain(|source, overlay| {
                         ui.mode == Mode::Auto
                             && scan.displays.iter().any(|item| {
                                 item.display.source == *source
+                                    && item.geometry.as_ref().is_none_or(|geometry| {
+                                        overlay.belongs_to(geometry.taskbar.hwnd())
+                                    })
                                     && ui
                                         .monitors
                                         .widget_for(
@@ -164,25 +178,25 @@ impl Manager {
                     let lost_layout = scan.displays.iter().any(|item| {
                         item.geometry.is_none() && self.overlays.contains_key(&item.display.source)
                     });
-                    if lost_layout {
-                        if self.recovery_scans < MAX_RECOVERY_SCANS {
-                            self.recovery_scans += 1;
-                            self.next_scan = self.next_scan.min(now + RECOVERY_INTERVAL);
-                        }
-                    } else {
-                        self.recovery_scans = 0;
+                    if !lost_layout {
+                        self.recover_until = None;
+                    } else if let Some(next) = self
+                        .recover_until
+                        .and_then(|until| recovery_scan(now, until))
+                    {
+                        self.next_scan = self.next_scan.min(next);
                     }
                     for item in &scan.displays {
                         if let Some(overlay) = self.overlays.get_mut(&item.display.source) {
                             overlay.update_geometry(scan.started, item.geometry.clone());
                         } else if ui.mode == Mode::Auto
-                            && item.geometry.is_some()
+                            && let Some(geometry) = &item.geometry
                             && let Some((_, position)) = ui.monitors.widget_for(
                                 item.display.id.as_deref(),
                                 item.display.primary,
                                 ui,
                             )
-                            && let Some(mut overlay) = Overlay::new(self.owner, position)
+                            && let Some(mut overlay) = Overlay::new(self.owner, position, geometry)
                         {
                             overlay.update_geometry(scan.started, item.geometry.clone());
                             self.overlays.insert(item.display.source.clone(), overlay);
@@ -302,5 +316,23 @@ fn info(item: &MonitorScan) -> MonitorInfo {
     MonitorInfo {
         display: item.display.clone(),
         dpi: item.geometry.as_ref().map(|geometry| geometry.dpi),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_retries_after_the_observed_shell_delay_and_expires() {
+        let start = Instant::now();
+        let until = start + RECOVERY_WINDOW;
+        let delayed = start + Duration::from_millis(3500);
+        assert_eq!(
+            recovery_scan(delayed, until),
+            Some(delayed + RECOVERY_INTERVAL)
+        );
+        assert_eq!(recovery_scan(until - RECOVERY_INTERVAL, until), None);
+        assert_eq!(recovery_scan(until, until), None);
     }
 }

@@ -13,6 +13,8 @@ pub(crate) enum ShellState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Foreground {
     Regular { covers_monitor: bool },
+    Desktop,
+    TaskSwitcher,
     VerifiedShell,
     Transition,
 }
@@ -35,6 +37,27 @@ impl Gate {
     }
 }
 
+pub(crate) fn after_focus_change(
+    state: ShellState,
+    foreground: Foreground,
+    previous: Gate,
+) -> Gate {
+    // Start can release focus before Windows clears QUNS_APP. Only lease existing pixels.
+    if state == ShellState::App
+        && matches!(previous, Gate::Shell | Gate::Transition)
+        && matches!(
+            foreground,
+            Foreground::Transition
+                | Foreground::Regular {
+                    covers_monitor: false
+                }
+        )
+    {
+        return Gate::Transition;
+    }
+    decide(state, foreground)
+}
+
 pub(crate) fn decide(state: ShellState, foreground: Foreground) -> Gate {
     use Foreground::*;
     use Gate::*;
@@ -42,6 +65,10 @@ pub(crate) fn decide(state: ShellState, foreground: Foreground) -> Gate {
     match (state, foreground) {
         // Lock, presentation mode and failed shell queries cannot be overridden.
         (ShellState::Blocked | Unknown, _) => Gate::Blocked,
+        (Accepts | Quiet, Desktop) => Normal,
+        // Start can release focus to the desktop before its App state clears.
+        (App, Desktop) => Gate::Shell,
+        (Accepts | Quiet | App, TaskSwitcher) => Gate::Shell,
         (
             Accepts | Quiet,
             Regular {
@@ -88,6 +115,10 @@ pub(crate) fn can_reuse_lease(drawn: bool, live: bool, young: bool, within_grace
     drawn && live && young && within_grace
 }
 
+pub(crate) fn retain_shell_visual(gate: Gate, drawn: bool, layout_dirty: bool) -> bool {
+    gate == Gate::Shell && drawn && !layout_dirty
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Insertion {
     BandHead,
@@ -105,6 +136,70 @@ pub(crate) fn insertion(bar_topmost: bool, preceding_topmost: Option<bool>) -> I
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn task_switcher_keeps_the_visual_without_enabling_input() {
+        use ShellState::*;
+        for state in [Accepts, Quiet, App] {
+            assert_eq!(decide(state, Foreground::TaskSwitcher), Gate::Shell);
+            assert!(!decide(state, Foreground::TaskSwitcher).interactive());
+        }
+        for state in [Busy, Exclusive, Blocked, Unknown] {
+            assert_eq!(decide(state, Foreground::TaskSwitcher), Gate::Blocked);
+        }
+    }
+
+    #[test]
+    fn start_to_window_keeps_only_a_noninteractive_transition() {
+        use ShellState::*;
+        let window = Foreground::Regular {
+            covers_monitor: false,
+        };
+        for previous in [Gate::Shell, Gate::Transition] {
+            for focus in [Foreground::Transition, window] {
+                let gate = after_focus_change(App, focus, previous);
+                assert_eq!(gate, Gate::Transition);
+                assert!(!gate.fresh() && !gate.interactive());
+            }
+            assert_eq!(after_focus_change(Accepts, window, previous), Gate::Normal);
+            assert_eq!(
+                after_focus_change(
+                    App,
+                    Foreground::Regular {
+                        covers_monitor: true
+                    },
+                    previous
+                ),
+                Gate::Blocked
+            );
+            for state in [Busy, Exclusive, Blocked, Unknown] {
+                assert_eq!(after_focus_change(state, window, previous), Gate::Blocked);
+            }
+        }
+        assert_eq!(after_focus_change(App, window, Gate::Normal), Gate::Blocked);
+    }
+
+    #[test]
+    fn desktop_focus_preserves_interaction_only_in_normal_notification_states() {
+        use ShellState::*;
+        for state in [Accepts, Quiet] {
+            assert_eq!(decide(state, Foreground::Desktop), Gate::Normal);
+            assert_eq!(
+                decide(
+                    state,
+                    Foreground::Regular {
+                        covers_monitor: true
+                    }
+                ),
+                Gate::Blocked
+            );
+        }
+        assert_eq!(decide(App, Foreground::Desktop), Gate::Shell);
+        assert!(!decide(App, Foreground::Desktop).interactive());
+        for state in [Busy, Exclusive, Blocked, Unknown] {
+            assert_eq!(decide(state, Foreground::Desktop), Gate::Blocked);
+        }
+    }
+
     #[test]
     fn shell_exception_does_not_disable_fullscreen_or_presentation_safety() {
         for state in [
@@ -187,6 +282,16 @@ mod tests {
         assert_eq!(insertion(true, None), Insertion::BandHead);
         assert_eq!(insertion(false, Some(false)), Insertion::AfterPreceding);
         assert_eq!(insertion(true, Some(true)), Insertion::AfterPreceding);
+    }
+
+    #[test]
+    fn retaining_a_shell_visual_requires_a_verified_gate_and_clean_existing_layout() {
+        assert!(retain_shell_visual(Gate::Shell, true, false));
+        for gate in [Gate::Normal, Gate::Transition, Gate::Blocked] {
+            assert!(!retain_shell_visual(gate, true, false));
+        }
+        assert!(!retain_shell_visual(Gate::Shell, false, false));
+        assert!(!retain_shell_visual(Gate::Shell, true, true));
     }
 
     #[test]
