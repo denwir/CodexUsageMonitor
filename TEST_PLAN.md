@@ -12,7 +12,11 @@
 - Monitor mode migration, field-level inheritance, missing and conflicting display identities, and secondary taskbar bounds at negative screen coordinates.
 - Autostart: current/absent/outdated/foreign shortcut, portable launch arguments, exact rollback, disabled and unknown Windows approval and elevation fixture decoding. No real Startup folder or registry writes in app tests.
 
+- Shell gating: verified Start/Search protected image paths vs lookalikes, regular fullscreen/notification modes, NULL/unknown focus, immutable bounded visual lease, different DPI/Explorer identity and topmost-to-non-topmost insertion.
+
 ## Manual Windows matrix
+
+- Issue #41: on Windows 11 with mock provider, open/close Start via mouse and Win key, then Search, ten cycles; repeat over borderless/exclusive fullscreen and two mixed-DPI displays. Verify that the widget follows its own panel and never comes over Start, a flyout or fullscreen; when geometry is unavailable the tray remains usable. Check popup/secondary click and recovery after close, taskbar reflow/autohide, Explorer restart. For diagnosis launch a separate QA process with `CODEX_USAGE_MONITOR_TRACE_TASKBAR=1` and capture its debugger output (only finite gate/hide/reuse codes; no titles, paths, IDs or usage data).
 
 - With an isolated Windows profile and mock provider, enable startup, sign out/in, verify one resident process with the selected profile and no persistent console. Delete/move the owned shortcut/EXE, verify status and explicit sync, disable Startup Apps in Windows and verify sync preserves OFF. Check portable history directory, turn off autostart and sign out/in to verify absence. Foreign shortcut and existing real profiles must remain untouched.
 

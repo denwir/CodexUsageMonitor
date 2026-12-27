@@ -8,24 +8,36 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, RECT, WPARAM},
+        Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM},
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
         },
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            Diagnostics::Debug::OutputDebugStringW,
+            SystemInformation::GetSystemWindowsDirectoryW,
+            Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
+            },
             WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
         },
         UI::{Accessibility::*, HiDpi::GetDpiForWindow, Shell::*, WindowsAndMessaging::*},
     },
-    core::{BOOL, BSTR, w},
+    core::{BOOL, BSTR, PCWSTR, PWSTR, w},
 };
 
 use super::{
     Apartment, CLASS, WIDGET_DIRTY, WIDGET_FOREGROUND, as_rect,
     monitors::{self, Display},
 };
-use crate::ui::Rect;
+use crate::{
+    taskbar_visibility::{
+        Foreground, Gate, ShellState, accept_snapshot, decide, trusted_shell_image, verified_layout,
+    },
+    ui::Rect,
+};
 
 pub(super) const TASKBAR_CLASS: windows::core::PCWSTR = w!("Shell_TrayWnd");
 
@@ -67,11 +79,26 @@ pub(super) struct Geometry {
     pub tray: Rect,
     pub occupied: Vec<Rect>,
     pub dpi: u32,
+    pub gate: Gate,
 }
 
 impl Geometry {
-    pub fn can_show(&self) -> bool {
-        self.taskbar.current(self.bar) && shell_allows_overlay(self.screen)
+    pub fn current(&self) -> bool {
+        let same_taskbar = self.taskbar.current(self.bar);
+        // SAFETY: Only query DPI for an HWND whose identity was just verified.
+        let live_dpi = if same_taskbar {
+            unsafe { GetDpiForWindow(self.taskbar.hwnd()) }
+        } else {
+            0
+        };
+        verified_layout(same_taskbar, self.dpi, live_dpi)
+    }
+
+    pub fn live_gate(&self) -> Gate {
+        if !self.current() || !live_bottom_band(self.taskbar, self.screen, self.bar, self.primary) {
+            return Gate::Blocked;
+        }
+        foreground_gate(self.taskbar, self.screen)
     }
 
     pub fn child_moved_outside(&self, child: HWND, footprint: Rect) -> bool {
@@ -275,9 +302,11 @@ fn scan(automation: &IUIAutomation, display: &Display, taskbar: Taskbar) -> Opti
     unsafe {
         let hwnd = taskbar.hwnd();
         let bar = window_rect(hwnd)?;
-        if !eligible(display, taskbar, bar) {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 {
             return None;
         }
+        let initial_gate = eligible(display, taskbar, bar)?;
         let root = automation.ElementFromHandle(hwnd).ok()?;
         let cache = automation.CreateCacheRequest().ok()?;
         cache
@@ -365,7 +394,12 @@ fn scan(automation: &IUIAutomation, display: &Display, taskbar: Taskbar) -> Opti
             let clock = window_rect(clock)?;
             (bar.contains(clock) && clock.left >= group.right).then_some(clock)
         })?;
-        if !eligible(display, taskbar, bar) || (!display.primary && group.right > tray.left) {
+        if GetDpiForWindow(hwnd) != dpi || (!display.primary && group.right > tray.left) {
+            return None;
+        }
+        let gate = eligible(display, taskbar, bar)?;
+        if !accept_snapshot(initial_gate, gate) {
+            trace("scan-gate-changed");
             return None;
         }
         Some(Geometry {
@@ -376,46 +410,21 @@ fn scan(automation: &IUIAutomation, display: &Display, taskbar: Taskbar) -> Opti
             group,
             tray,
             occupied,
-            dpi: GetDpiForWindow(hwnd),
+            dpi,
+            gate,
         })
     }
 }
 
-fn eligible(display: &Display, taskbar: Taskbar, bar: Rect) -> bool {
+fn eligible(display: &Display, taskbar: Taskbar, bar: Rect) -> Option<Gate> {
     if !bottom_bar(display.screen, display.work, bar)
         || !taskbar.current(bar)
-        || !shell_allows_overlay(display.screen)
+        || !live_bottom_band(taskbar, display.screen, bar, display.primary)
     {
-        return false;
+        return None;
     }
-    // SAFETY: Read the shell's state and re-check the live monitor and taskbar.
-    unsafe {
-        let hwnd = taskbar.hwnd();
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
-            || as_rect(info.rcMonitor) != display.screen
-            || as_rect(info.rcWork) != display.work
-        {
-            return false;
-        }
-        let mut appbar = APPBARDATA {
-            cbSize: size_of::<APPBARDATA>() as u32,
-            ..Default::default()
-        };
-        if SHAppBarMessage(ABM_GETSTATE, &mut appbar) & ABS_AUTOHIDE as usize != 0 {
-            return false;
-        }
-        if display.primary {
-            SHAppBarMessage(ABM_GETTASKBARPOS, &mut appbar) != 0 && as_rect(appbar.rc) == bar
-        } else {
-            appbar.uEdge = ABE_BOTTOM;
-            appbar.rc = info.rcMonitor;
-            SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut appbar) == 0
-        }
-    }
+    let gate = foreground_gate(taskbar, display.screen);
+    gate.fresh().then_some(gate)
 }
 
 fn bottom_bar(screen: Rect, work: Rect, bar: Rect) -> bool {
@@ -436,39 +445,199 @@ fn is_taskbar_container(bar: Rect, bounds: Rect, class: &BSTR, role: UIA_CONTROL
             || *class == "Xaml_WindowedPopupClass")
 }
 
-fn shell_allows_overlay(screen: Rect) -> bool {
-    // SAFETY: This reads the shell's current notification state without changing it.
-    let state = unsafe { SHQueryUserNotificationState() }.ok();
-    matches!(state, Some(QUNS_ACCEPTS_NOTIFICATIONS | QUNS_QUIET_TIME))
-        && fullscreen_on(screen) == Some(false)
+// These are notification states, not physical occupancy evidence. Only known
+// shell hosts can receive the narrow exception; the overlay is then placed in
+// the taskbar's own Z-order band, never over an occluding shell window.
+fn foreground_gate(taskbar: Taskbar, screen: Rect) -> Gate {
+    // SAFETY: These are read-only shell/window queries with live output buffers.
+    unsafe {
+        let state = match SHQueryUserNotificationState() {
+            Ok(QUNS_ACCEPTS_NOTIFICATIONS) => ShellState::Accepts,
+            Ok(QUNS_QUIET_TIME) => ShellState::Quiet,
+            Ok(QUNS_BUSY) => ShellState::Busy,
+            Ok(QUNS_RUNNING_D3D_FULL_SCREEN) => ShellState::Exclusive,
+            Ok(QUNS_APP) => ShellState::App,
+            Ok(_) => ShellState::Blocked,
+            Err(_) => ShellState::Unknown,
+        };
+        if matches!(state, ShellState::Blocked | ShellState::Unknown) {
+            trace("gate-notification-state-blocked-or-unknown");
+            return Gate::Blocked;
+        }
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            trace("foreground-hwnd-unavailable");
+            return decide(state, Foreground::Transition);
+        }
+        let Some(bounds) =
+            window_rect(hwnd).filter(|bounds| bounds.width() > 0 && bounds.height() > 0)
+        else {
+            trace("foreground-bounds-unavailable");
+            return decide(state, Foreground::Transition);
+        };
+        let ordinary = Foreground::Regular {
+            covers_monitor: bounds.contains(screen),
+        };
+        let normal = decide(state, ordinary);
+        // Fast path for ordinary windows. A XAML foreground may be Start or
+        // Search even when notifications are accepted; its class only selects
+        // whether to verify its protected executable, never grants an override.
+        let mut class = [0u16; 64];
+        let class_len = GetClassNameW(hwnd, &mut class).min(class.len() as i32) as usize;
+        let possible_host = class_len != 0
+            && [
+                w!("Windows.UI.Core.CoreWindow"),
+                w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+                w!("Xaml_WindowedPopupClass"),
+            ]
+            .into_iter()
+            .any(|expected| class[..class_len] == *expected.as_wide());
+        if normal == Gate::Normal && !possible_host {
+            return normal;
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return normal;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_err()
+            || cloaked != 0
+        {
+            return normal;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid()
+            || monitor != MonitorFromWindow(taskbar.hwnd(), MONITOR_DEFAULTTONEAREST)
+        {
+            return normal;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let local_explorer =
+            pid != 0 && pid == taskbar.pid && GetAncestor(hwnd, GA_ROOTOWNER) == taskbar.hwnd();
+        if (local_explorer && normal != Gate::Normal)
+            || (!local_explorer && trusted_shell_window(hwnd))
+        {
+            trace("foreground-verified-shell");
+            return decide(state, Foreground::VerifiedShell);
+        }
+        if normal == Gate::Blocked {
+            trace(if bounds.contains(screen) {
+                "foreground-covering-monitor"
+            } else {
+                "gate-notification-state-not-accepted"
+            });
+        }
+        normal
+    }
+}
+
+fn trusted_shell_window(hwnd: HWND) -> bool {
+    // SAFETY: Query only the foreground process with minimum query rights and
+    // close the handle on every return. No file is opened and no path is logged.
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut image = [0u16; 1024];
+        let mut size = image.len() as u32;
+        let queried = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(image.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(process);
+        if !queried || size as usize >= image.len() {
+            return false;
+        }
+        let mut root = [0u16; 260];
+        let root_size = GetSystemWindowsDirectoryW(Some(&mut root)) as usize;
+        if root_size == 0 || root_size >= root.len() {
+            return false;
+        }
+        let (Ok(root), Ok(image)) = (
+            String::from_utf16(&root[..root_size]),
+            String::from_utf16(&image[..size as usize]),
+        ) else {
+            return false;
+        };
+        // Verify the foreground has not changed while the process was queried.
+        let mut current_pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut current_pid));
+        hwnd == GetForegroundWindow() && current_pid == pid && trusted_shell_image(&root, &image)
+    }
+}
+
+fn live_bottom_band(taskbar: Taskbar, screen: Rect, bar: Rect, primary: bool) -> bool {
+    // SAFETY: Verify physical monitor/work area and autohide state; do not
+    // accept an old slot after a taskbar relocation or display change.
+    unsafe {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let hwnd = taskbar.hwnd();
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+            || as_rect(info.rcMonitor) != screen
+            || !bottom_bar(screen, as_rect(info.rcWork), bar)
+        {
+            return false;
+        }
+        let mut appbar = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        if SHAppBarMessage(ABM_GETSTATE, &mut appbar) & ABS_AUTOHIDE as usize != 0 {
+            return false;
+        }
+        if primary {
+            // A missing AppBar response is not a changed position: the live
+            // visible taskbar HWND and exact monitor/work-area reservation
+            // were just checked. A conflicting response still fails closed.
+            let reported = SHAppBarMessage(ABM_GETTASKBARPOS, &mut appbar);
+            reported == 0 || as_rect(appbar.rc) == bar
+        } else {
+            appbar.uEdge = ABE_BOTTOM;
+            appbar.rc = info.rcMonitor;
+            SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut appbar) == 0
+        }
+    }
 }
 
 pub(super) fn taskbar_focus_if_in_place(geometry: &Geometry) -> Option<bool> {
-    // SAFETY: These queries inspect the live shell window and never change its state.
-    unsafe {
-        let taskbar = geometry.taskbar.hwnd();
-        let mut appbar = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            ..Default::default()
-        };
-        (geometry.taskbar.current(geometry.bar)
-            && SHAppBarMessage(ABM_GETSTATE, &mut appbar) & ABS_AUTOHIDE as usize == 0
-            && shell_allows_overlay(geometry.screen))
-        .then(|| GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == taskbar)
+    // Preserve the existing visual-only Explorer context menu accommodation,
+    // but never use it for a different shell host or a changed monitor/DPI.
+    if geometry.live_gate() != Gate::Normal {
+        return None;
     }
+    // SAFETY: This is a read-only window query; the live gate just checked the taskbar.
+    Some(unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == geometry.taskbar.hwnd() })
 }
 
-fn fullscreen_on(screen: Rect) -> Option<bool> {
-    // SAFETY: All screen-query arguments are valid and none of the handles are retained.
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_invalid() {
-            return None;
-        }
-        let mut window = RECT::default();
-        GetWindowRect(hwnd, &mut window).ok()?;
-        Some(as_rect(window).contains(screen))
+/// Optional finite diagnostic codes. No process names, paths, HWNDs, account
+/// information, titles, coordinates or files. Disabled unless explicitly enabled.
+pub(super) fn trace(code: &'static str) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var_os("CODEX_USAGE_MONITOR_TRACE_TASKBAR").is_some_and(|v| v == "1")
+    }) {
+        return;
     }
+    let text = super::wide(&format!("CodexUsageMonitor taskbar: {code}"));
+    // SAFETY: text is a terminated buffer, valid for the synchronous call.
+    unsafe { OutputDebugStringW(PCWSTR(text.as_ptr())) };
 }
 
 pub(super) struct Hook(HWINEVENTHOOK);

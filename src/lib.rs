@@ -8,5 +8,7 @@ mod identity;
 #[cfg(windows)]
 pub mod platform;
 pub mod provider;
+#[cfg(any(windows, test))]
+mod taskbar_visibility;
 #[cfg(windows)]
 mod ui;
