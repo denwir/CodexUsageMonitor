@@ -22,6 +22,14 @@ fn main() {
         .expect("Windows SDK resource compiler (rc.exe) was not found");
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let resource = output.join("app.res");
+    // Layered child windows require a Windows compatibility manifest.
+    println!("cargo::rerun-if-changed=design/app.manifest");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("design/app.manifest");
+    println!("cargo::rustc-link-arg=/MANIFEST:EMBED");
+    println!(
+        "cargo::rustc-link-arg=/MANIFESTINPUT:{}",
+        manifest.display()
+    );
     let major = env!("CARGO_PKG_VERSION_MAJOR")
         .parse::<u16>()
         .expect("Major version fits VERSIONINFO");

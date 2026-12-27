@@ -107,6 +107,16 @@ const NAV: usize = 2200;
 
 const FORM_WIDTH: i32 = 340;
 const FIELD_WIDTH: i32 = 302;
+const FOOTER_INSET: i32 = 16;
+
+fn settings_size(metrics: crate::ui::Settings, preview_width: i32) -> [i32; 2] {
+    let columns = FORM_WIDTH + preview_width.max(FORM_WIDTH);
+    // Cards end 4 DIP before the column edge.
+    [
+        metrics.navigation_width + columns - 4 + FOOTER_INSET,
+        metrics.window_size[1],
+    ]
+}
 const FOOTER: i32 = 52;
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
 
@@ -465,7 +475,7 @@ impl Dialog {
                 info.rcWork,
                 GetDpiForWindow(hwnd),
                 saved.point.filter(|_| target.is_some()),
-                tokens.settings.window_size,
+                settings_size(tokens.settings, FORM_WIDTH),
             )?;
             SetWindowPos(
                 hwnd,
@@ -598,7 +608,7 @@ impl Dialog {
                 page.set(Some(section));
                 label(
                     section.title(&config.ui.locale),
-                    [16, 16, 336, 30],
+                    [16, 16, FORM_WIDTH - 20, 30],
                     Kind::Title,
                     0,
                 )?;
@@ -867,10 +877,15 @@ impl Dialog {
             }
             page.set(None);
             for (id, caption, x, width) in [
-                (RESET, t("Сбросить раздел", "Reset section"), 16, 140),
-                (CANCEL, t("Отмена", "Cancel"), -316, 96),
-                (APPLY, t("Применить", "Apply"), -212, 96),
-                (SAVE, t("Сохранить", "Save"), -108, 92),
+                (
+                    RESET,
+                    t("Сбросить раздел", "Reset section"),
+                    FOOTER_INSET,
+                    140,
+                ),
+                (CANCEL, t("Отмена", "Cancel"), -300 - FOOTER_INSET, 96),
+                (APPLY, t("Применить", "Apply"), -196 - FOOTER_INSET, 96),
+                (SAVE, t("Сохранить", "Save"), -92 - FOOTER_INSET, 92),
             ] {
                 control(
                     w!("BUTTON"),
@@ -1245,6 +1260,16 @@ mod tests {
             );
             assert!(!cleared.is_empty());
         }
+    }
+
+    #[test]
+    fn settings_width_tracks_columns_and_full_preview() {
+        let tokens = Tokens::load().unwrap();
+        let metrics = tokens.settings;
+        assert_eq!(settings_size(metrics, FORM_WIDTH)[0], 892);
+        assert_eq!(settings_size(metrics, FORM_WIDTH - 20)[0], 892);
+        let full = tokens.dashboard.size(DashboardMode::Standard).0 + 36;
+        assert_eq!(settings_size(metrics, full), metrics.window_size);
     }
 
     #[test]

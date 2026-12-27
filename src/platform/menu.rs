@@ -101,11 +101,10 @@ struct SurfaceColors {
     palette: Palette,
     background: Object,
     border: Object,
-    hover_brush: Object,
-    pressed_brush: Object,
-    focus_brush: Object,
-    icon_brush: Object,
-    accent_brush: Object,
+    hover: Rgb,
+    pressed: Rgb,
+    icon: Rgb,
+    accent: Rgb,
 }
 
 impl SurfaceColors {
@@ -129,11 +128,10 @@ impl SurfaceColors {
             palette,
             background: brush(base)?,
             border: brush(palette.border)?,
-            hover_brush: brush(interaction(tokens.widget.hover_opacity))?,
-            pressed_brush: brush(interaction(tokens.widget.pressed_opacity))?,
-            focus_brush: brush(palette.accent)?,
-            icon_brush: brush(tile(palette.text, tokens.menu.icon_tint))?,
-            accent_brush: brush(tile(palette.accent, tokens.menu.accent_tint))?,
+            hover: interaction(tokens.widget.hover_opacity),
+            pressed: interaction(tokens.widget.pressed_opacity),
+            icon: tile(palette.text, tokens.menu.icon_tint),
+            accent: tile(palette.accent, tokens.menu.accent_tint),
         })
     }
 }
@@ -568,34 +566,30 @@ impl Content {
             let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
             let selected = palette.high_contrast && (pressed || hovered);
             FillRect(dc, &item.rcItem, HBRUSH(colors.background.0.0));
-            let fill = if pressed {
-                Some(&colors.pressed_brush)
-            } else if hovered {
-                Some(&colors.hover_brush)
-            } else if self.about {
-                Some(&colors.icon_brush)
+            let base = if self.about {
+                palette.window
             } else {
-                None
+                palette.card
             };
-            if fill.is_some() || focused {
-                let shape = rounded_region(item.rcItem, self.row_radius);
-                let region = HRGN(shape.0.0);
-                if !region.is_invalid() {
-                    if let Some(fill) = fill {
-                        let _ = FillRgn(dc, region, HBRUSH(fill.0.0));
-                    }
-                    if focused {
-                        let _ = FrameRgn(
-                            dc,
-                            region,
-                            HBRUSH(colors.focus_brush.0.0),
-                            self.focus_width,
-                            self.focus_width,
-                        );
-                        if selected {
-                            let _ = DrawFocusRect(dc, &item.rcItem);
-                        }
-                    }
+            let fill = if pressed {
+                colors.pressed
+            } else if hovered {
+                colors.hover
+            } else if self.about {
+                colors.icon
+            } else {
+                base
+            };
+            if fill != base || focused {
+                super::corners::control(
+                    dc,
+                    item.rcItem,
+                    self.row_radius,
+                    self.focus_width,
+                    [base, if focused { palette.accent } else { fill }, fill],
+                );
+                if focused && selected {
+                    let _ = DrawFocusRect(dc, &item.rcItem);
                 }
             }
             SetBkMode(dc, TRANSPARENT);
@@ -610,15 +604,8 @@ impl Content {
             };
             let primary = row.id == OPEN;
             if !self.about && !palette.high_contrast {
-                let tile = rounded_region(icon, self.icon_radius);
-                let tile_brush = if primary {
-                    &colors.accent_brush
-                } else {
-                    &colors.icon_brush
-                };
-                if !tile.0.is_invalid() {
-                    let _ = FillRgn(dc, HRGN(tile.0.0), HBRUSH(tile_brush.0.0));
-                }
+                let tile = if primary { colors.accent } else { colors.icon };
+                super::corners::control(dc, icon, self.icon_radius, 0, [fill, tile, tile]);
             }
             let icon_color = if selected {
                 palette.on_accent
@@ -701,23 +688,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             Err(_) => LRESULT(0),
         }
     }
-}
-
-fn rounded_region(bounds: RECT, radius: i32) -> Object {
-    // SAFETY: The region owns its geometry and Object releases the GDI handle.
-    Object(
-        unsafe {
-            CreateRoundRectRgn(
-                bounds.left,
-                bounds.top,
-                bounds.right,
-                bounds.bottom,
-                radius * 2,
-                radius * 2,
-            )
-        }
-        .into(),
-    )
 }
 
 fn tint(base: Rgb, overlay: Rgb, amount: f64) -> Rgb {

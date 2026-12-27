@@ -30,7 +30,7 @@ use crate::{
 
 use super::{
     ABOUT, EXIT, OPEN, REFRESH, REPOSITORY, SETTINGS, Window, brush, colorref, local,
-    make_font_with_quality, rounded_region, wide,
+    make_font_with_quality, wide,
 };
 use crate::platform::{Menu, mouse_menu::MouseMenu, widget::Object};
 
@@ -252,7 +252,6 @@ struct Drawing {
     icons: Object,
     chevron: Object,
     base: Object,
-    highlight: Object,
     line: Object,
     colors: MenuColors,
     accent: Rgb,
@@ -400,7 +399,6 @@ impl NativeMenu {
                 icons,
                 chevron,
                 base: brush(colors.background)?,
-                highlight: brush(colors.hover)?,
                 line: brush(colors.separator)?,
                 colors,
                 accent: ctx.palette.accent,
@@ -883,7 +881,8 @@ impl Drawing {
                 let disabled = info.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
                 let selected = !disabled && info.itemState.0 & ODS_SELECTED.0 != 0;
                 if selected {
-                    let shape = rounded_region(
+                    crate::platform::corners::control(
+                        dc,
                         RECT {
                             left: bounds.left + m.hover_inset,
                             top: bounds.top + 1,
@@ -891,10 +890,9 @@ impl Drawing {
                             bottom: bounds.bottom - 1,
                         },
                         m.hover_radius,
+                        0,
+                        [self.colors.background, self.colors.hover, self.colors.hover],
                     );
-                    if !shape.0.is_invalid() {
-                        let _ = FillRgn(dc, HRGN(shape.0.0), HBRUSH(self.highlight.0.0));
-                    }
                 }
                 SetBkMode(dc, TRANSPARENT);
                 let foreground = if disabled {

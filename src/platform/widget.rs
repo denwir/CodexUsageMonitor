@@ -24,7 +24,7 @@ use crate::{
         state::Connection,
         usage::{LimitBand, RemainingPercent},
     },
-    taskbar_visibility::{Gate, Insertion, can_reuse_lease, insertion},
+    taskbar_visibility::{Gate, Insertion, can_reuse_lease, insertion, retain_shell_visual},
     ui::{
         Font, Palette, Rect, ResolvedTheme, Rgb, Tokens, Widget, contrast, fill_length,
         place_widget, px,
@@ -40,6 +40,7 @@ use super::{
 };
 
 const LAYOUT_GRACE: Duration = Duration::from_millis(250);
+const PRIMARY_FOCUS_GRACE: Duration = Duration::from_millis(500);
 const MAX_AGE: Duration = Duration::from_millis(1200);
 const SAMPLES: i32 = 2;
 
@@ -167,6 +168,7 @@ pub(super) struct Overlay {
     owner: HWND,
     layout_deadline: Option<Instant>,
     layout_dirty: bool,
+    input_paused: bool,
     geometry: Option<(Instant, Geometry)>,
     gate: Gate,
     background: Option<[Rgb; 5]>,
@@ -175,42 +177,58 @@ pub(super) struct Overlay {
 }
 
 impl Overlay {
-    pub fn new(owner: HWND, position: Option<WidgetPosition>) -> Option<Self> {
+    pub fn new(owner: HWND, position: Option<WidgetPosition>, geometry: &Geometry) -> Option<Self> {
+        let child = geometry.primary;
+        let bar = geometry.taskbar.hwnd();
+        let mut extended = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        let style = if child {
+            WS_CHILD | WS_CLIPSIBLINGS
+        } else {
+            extended |= WS_EX_TOPMOST;
+            WS_POPUP
+        };
         // SAFETY: This is our private, non-activating window. Layered + transparent forwards
         // mouse input to windows below it, including while Explorer is changing its layout.
         let window = Window(unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW
-                    | WS_EX_TOPMOST
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT,
+                extended,
                 w!("STATIC"),
                 w!("Codex Usage Widget"),
-                WS_POPUP,
+                style,
                 0,
                 0,
                 0,
                 0,
-                None,
+                child.then_some(bar),
                 None,
                 None,
                 None,
             )
             .ok()?
         });
-        Some(Self {
+        let overlay = Self {
             position,
             window,
             owner,
             layout_deadline: None,
             layout_dirty: false,
+            input_paused: false,
             geometry: None,
             gate: Gate::Blocked,
             background: None,
             drawing: None,
             appearance: None,
-        })
+        };
+        overlay.belongs_to(bar).then_some(overlay)
+    }
+
+    pub fn belongs_to(&self, bar: HWND) -> bool {
+        // SAFETY: Inspect only our live window and its current parent.
+        unsafe {
+            IsWindow(Some(self.window.0)).as_bool()
+                && (GetWindowLongW(self.window.0, GWL_STYLE) as u32 & WS_CHILD.0 == 0
+                    || GetParent(self.window.0).ok() == Some(bar))
+        }
     }
 
     fn set_gate(&mut self, gate: Gate) {
@@ -229,6 +247,7 @@ impl Overlay {
     }
 
     pub fn invalidate(&mut self) {
+        self.input_paused = false;
         self.layout_deadline = None;
         self.layout_dirty = false;
         self.geometry = None;
@@ -245,8 +264,22 @@ impl Overlay {
             })
     }
 
-    pub fn taskbar_changed(&mut self) {
+    pub fn taskbar_changed(&mut self, reordered: bool) {
+        if reordered
+            && self.geometry.as_ref().is_some_and(|(_, geometry)| {
+                geometry.primary
+                    || self.gate == Gate::Shell
+                    || self.gate == Gate::Transition
+                    || geometry.live_gate() == Gate::Shell
+            })
+        {
+            // Start emits taskbar reorder events before its foreground changes.
+            // Keep the clean frame, but wait for the next scan to restore input.
+            self.recheck_foreground(true);
+            return;
+        }
         if !self.gate.interactive() {
+            trace("reset-layout-taskbar-event");
             self.invalidate();
             return;
         }
@@ -266,27 +299,37 @@ impl Overlay {
 
     pub fn update_geometry(&mut self, started: Instant, geometry: Option<Geometry>) {
         if let Some(geometry) = geometry {
+            self.input_paused = false;
             self.set_gate(geometry.gate);
             self.geometry = Some((started, geometry));
             self.layout_deadline = None;
             self.layout_dirty = false;
         } else if !self.keep_layout_after_empty_scan(Instant::now()) {
+            trace("reset-layout-empty-scan");
             self.invalidate();
         }
     }
 
     pub fn foreground_changed(&mut self) {
+        self.recheck_foreground(false);
+    }
+
+    fn recheck_foreground(&mut self, pause_input: bool) {
         let Some((_, geometry)) = &self.geometry else {
             return;
         };
-        let gate = geometry.live_gate();
+        let gate = geometry.live_gate_after(self.gate);
         match gate {
-            Gate::Blocked => self.invalidate(),
+            Gate::Blocked => {
+                trace("reset-layout-blocked-gate");
+                self.invalidate();
+            }
             Gate::Transition => {
                 // A momentarily absent foreground HWND is not positive evidence
                 // of fullscreen, but cannot authorize a new or interactive slot.
                 self.set_gate(Gate::Transition);
                 if !self.bounded_existing_layout(Instant::now()) {
+                    trace("reset-layout-transition-expired");
                     self.invalidate();
                 } else {
                     self.restore_or_hide(false);
@@ -298,14 +341,21 @@ impl Overlay {
                 if gate == Gate::Normal && self.gate != Gate::Normal {
                     self.set_gate(Gate::Transition);
                     if !self.bounded_existing_layout(Instant::now()) {
+                        trace("reset-layout-return-expired");
                         self.invalidate();
                         return;
                     }
                 } else {
                     self.set_gate(gate);
-                    // A shell change may invalidate the old UIA layout. Reuse
-                    // its already drawn pixels only for a bounded clean lease.
-                    if gate == Gate::Shell && !self.bounded_existing_layout(Instant::now()) {
+                    if gate == Gate::Normal && pause_input {
+                        self.input_paused = true;
+                        self.layout_deadline
+                            .get_or_insert(Instant::now() + LAYOUT_GRACE);
+                    }
+                    if gate == Gate::Shell
+                        && self.layout_dirty
+                        && !self.bounded_existing_layout(Instant::now())
+                    {
                         self.invalidate();
                         return;
                     }
@@ -319,18 +369,24 @@ impl Overlay {
     }
 
     fn bounded_existing_layout(&mut self, now: Instant) -> bool {
-        let (live, young) = self
-            .geometry
-            .as_ref()
-            .map_or((false, false), |(started, geometry)| {
-                (
-                    geometry.current(),
-                    now.saturating_duration_since(*started) < MAX_AGE,
-                )
-            });
+        let (live, young, primary) =
+            self.geometry
+                .as_ref()
+                .map_or((false, false, false), |(started, geometry)| {
+                    (
+                        // The primary child stays clipped to the panel during a short reflow.
+                        geometry.current() && (!self.layout_dirty || geometry.primary),
+                        now.saturating_duration_since(*started) < MAX_AGE,
+                        geometry.primary,
+                    )
+                });
+        if primary && !self.gate.interactive() {
+            self.layout_deadline
+                .get_or_insert(now + PRIMARY_FOCUS_GRACE);
+        }
         can_reuse_lease(
             self.drawing.is_some(),
-            live && !self.layout_dirty,
+            live,
             young,
             layout_grace_active(&mut self.layout_deadline, now),
         )
@@ -346,7 +402,8 @@ impl Overlay {
         let Some((_, geometry)) = &self.geometry else {
             return false;
         };
-        if !geometry.current() {
+        if !geometry.current() || !self.belongs_to(geometry.taskbar.hwnd()) {
+            trace("z-order-geometry-before");
             return false;
         }
         // SAFETY: Only our HWND is changed. Read the shell's actual Z-order
@@ -359,6 +416,21 @@ impl Overlay {
             let band = topmost(bar);
             let wanted_visible = show || self.drawing.is_some();
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            if geometry.primary {
+                if !wanted_visible {
+                    return true;
+                }
+                if show || !IsWindowVisible(widget).as_bool() {
+                    if SetWindowPos(widget, Some(HWND_TOP), 0, 0, 0, 0, flags | SWP_SHOWWINDOW)
+                        .is_err()
+                    {
+                        trace("child-show-failed");
+                        return false;
+                    }
+                    trace("child-raised");
+                }
+                return IsWindowVisible(widget).as_bool() && geometry.current();
+            }
             let band_head = if band { HWND_TOPMOST } else { HWND_NOTOPMOST };
             let current_band = topmost(widget);
             if current_band == band
@@ -373,6 +445,7 @@ impl Overlay {
                 && SetWindowPos(widget, Some(band_head), 0, 0, 0, 0, flags | SWP_HIDEWINDOW)
                     .is_err()
             {
+                trace("z-order-band-change-failed");
                 return false;
             }
             let preceding = GetWindow(bar, GW_HWNDPREV).ok();
@@ -390,6 +463,7 @@ impl Overlay {
                     )
                     .is_err()
                 {
+                    trace("z-order-show-failed");
                     return false;
                 }
             } else {
@@ -405,15 +479,68 @@ impl Overlay {
                     flags
                 };
                 if SetWindowPos(widget, Some(after), 0, 0, 0, 0, flags).is_err() {
+                    trace("z-order-insert-failed");
                     return false;
                 }
             }
             // A concurrent shell reflow or Z-order change may invalidate our
             // insertion. Do not leave the widget floating over other windows.
-            geometry.current()
-                && topmost(widget) == topmost(bar)
-                && GetWindow(bar, GW_HWNDPREV).ok() == Some(widget)
-                && (!wanted_visible || IsWindowVisible(widget).as_bool())
+            let reason = if !geometry.current() {
+                "z-order-geometry-after"
+            } else if topmost(widget) != topmost(bar) {
+                "z-order-band-mismatch"
+            } else if GetWindow(bar, GW_HWNDPREV).ok() != Some(widget)
+                && !(self.gate == Gate::Shell && self.safe_shell_order(widget, bar))
+            {
+                "z-order-not-adjacent"
+            } else if wanted_visible && !IsWindowVisible(widget).as_bool() {
+                "z-order-not-visible"
+            } else {
+                return true;
+            };
+            trace(reason);
+            false
+        }
+    }
+
+    fn safe_shell_order(&self, widget: HWND, bar: HWND) -> bool {
+        let Some((_, geometry)) = &self.geometry else {
+            return false;
+        };
+        // SAFETY: Walk the live Z-order without modifying other windows.
+        // A window whose bounds cannot be read cannot be skipped.
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if foreground == bar || geometry.live_gate() != Gate::Shell {
+                return false;
+            }
+            let mut bounds = RECT::default();
+            if GetWindowRect(widget, &mut bounds).is_err() {
+                return false;
+            }
+            let region = super::as_rect(bounds);
+            let mut window = bar;
+            let mut reached_widget = false;
+            // shortcut: bound the Z-order walk, revisit if real shell sessions exceed it.
+            for _ in 0..64 {
+                let Ok(previous) = GetWindow(window, GW_HWNDPREV) else {
+                    return false;
+                };
+                window = previous;
+                if window == foreground {
+                    return reached_widget && GetForegroundWindow() == foreground;
+                }
+                if window == widget {
+                    reached_widget = true;
+                } else if !reached_widget
+                    && IsWindowVisible(window).as_bool()
+                    && (GetWindowRect(window, &mut bounds).is_err()
+                        || super::as_rect(bounds).intersects(region))
+                {
+                    return false;
+                }
+            }
+            false
         }
     }
 
@@ -436,7 +563,7 @@ impl Overlay {
     }
 
     pub fn anchor(&self) -> Option<Rect> {
-        if !self.gate.interactive() {
+        if !self.gate.interactive() || self.input_paused {
             return None;
         }
         if self
@@ -460,7 +587,7 @@ impl Overlay {
     }
 
     fn update_menu_target(&self) {
-        if !self.gate.interactive() {
+        if !self.gate.interactive() || self.input_paused {
             MouseMenu::set_target(self.window.0, None);
             return;
         }
@@ -510,6 +637,12 @@ impl Overlay {
     ) {
         let palette = appearance.palette;
         let now = Instant::now();
+        if matches!(self.gate, Gate::Shell | Gate::Transition) && self.drawing.is_some() {
+            // UI Automation can lose the layout during Start. Keep only the
+            // existing visual and revalidate the real panel and shell on each tick.
+            self.foreground_changed();
+            return;
+        }
         if self
             .geometry
             .as_ref()
@@ -615,9 +748,13 @@ impl Overlay {
         let Some((_, geometry)) = &self.geometry else {
             return false;
         };
-        let gate = geometry.live_gate();
+        let gate = geometry.live_gate_after(self.gate);
         if gate == Gate::Blocked {
             return false;
+        }
+        if retain_shell_visual(gate, self.drawing.is_some(), self.layout_dirty) {
+            self.set_gate(Gate::Shell);
+            return true;
         }
         // An unknown foreground or a verified Start/Search host is not the
         // Explorer context menu. Keep only already drawn, leased pixels for a
@@ -793,13 +930,19 @@ fn paint(hwnd: HWND, widget: &Widget, font: &Font, drawing: Drawing) -> Option<(
     render_surface(widget, font, drawing, |screen, dc, size| {
         // SAFETY: The layered window copies from the selected DIB synchronously.
         unsafe {
+            let mut destination = POINT {
+                x: drawing.region.left,
+                y: drawing.region.top,
+            };
+            if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD.0 != 0
+                && !ScreenToClient(GetParent(hwnd).ok()?, &mut destination).as_bool()
+            {
+                return None;
+            }
             UpdateLayeredWindow(
                 hwnd,
                 Some(screen),
-                Some(&POINT {
-                    x: drawing.region.left,
-                    y: drawing.region.top,
-                }),
+                Some(&destination),
                 Some(&size),
                 Some(dc),
                 Some(&POINT::default()),
@@ -1909,7 +2052,6 @@ mod tests {
         use super::super::{WIDGET_CONTEXT_MENU, mouse_menu::handle_button};
 
         let tokens = Tokens::load().unwrap();
-        let mut overlay = Overlay::new(HWND::default(), None).unwrap();
         use crate::platform::taskbar::{ScanRequest, Scanner};
         use std::sync::mpsc::TryRecvError;
         let scanner = Scanner::start().unwrap();
@@ -1938,6 +2080,8 @@ mod tests {
                 _ => panic!("no verified taskbar layout"),
             }
         };
+        let mut overlay = Overlay::new(HWND::default(), None, &geometry).unwrap();
+        assert!(overlay.belongs_to(geometry.taskbar.hwnd()));
         let region = [
             None,
             Some(WidgetPosition::Left),
@@ -2012,7 +2156,7 @@ mod tests {
         };
 
         assert!(handle_button(WM_RBUTTONDOWN, center));
-        overlay.taskbar_changed();
+        overlay.taskbar_changed(false);
         assert!(handle_button(WM_RBUTTONUP, center));
         assert_posted();
 

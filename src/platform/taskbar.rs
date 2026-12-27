@@ -34,7 +34,8 @@ use super::{
 };
 use crate::{
     taskbar_visibility::{
-        Foreground, Gate, ShellState, accept_snapshot, decide, trusted_shell_image, verified_layout,
+        Foreground, Gate, ShellState, accept_snapshot, after_focus_change, decide,
+        trusted_shell_image, verified_layout,
     },
     ui::Rect,
 };
@@ -95,10 +96,19 @@ impl Geometry {
     }
 
     pub fn live_gate(&self) -> Gate {
-        if !self.current() || !live_bottom_band(self.taskbar, self.screen, self.bar, self.primary) {
+        self.live_gate_after(Gate::Blocked)
+    }
+
+    pub fn live_gate_after(&self, previous: Gate) -> Gate {
+        if !self.current() {
+            trace("gate-taskbar-identity-or-bounds");
             return Gate::Blocked;
         }
-        foreground_gate(self.taskbar, self.screen)
+        if !live_bottom_band(self.taskbar, self.screen, self.bar, self.primary) {
+            trace("gate-taskbar-band-unavailable");
+            return Gate::Blocked;
+        }
+        foreground_gate(self.taskbar, self.screen, previous)
     }
 
     pub fn child_moved_outside(&self, child: HWND, footprint: Rect) -> bool {
@@ -317,6 +327,7 @@ fn scan(automation: &IUIAutomation, display: &Display, taskbar: Taskbar) -> Opti
             UIA_ControlTypePropertyId,
             UIA_BoundingRectanglePropertyId,
             UIA_IsOffscreenPropertyId,
+            UIA_ProcessIdPropertyId,
         ] {
             cache.AddProperty(property).ok()?;
         }
@@ -337,6 +348,10 @@ fn scan(automation: &IUIAutomation, display: &Display, taskbar: Taskbar) -> Opti
         for index in 0..count {
             let node = nodes.GetElement(index).ok()?;
             if node.CachedIsOffscreen().ok()?.as_bool() {
+                continue;
+            }
+            // The shell's UIA subtree may include our own widget.
+            if node.CachedProcessId().ok()? as u32 == std::process::id() {
                 continue;
             }
             let bounds = as_rect(node.CachedBoundingRectangle().ok()?);
@@ -423,7 +438,7 @@ fn eligible(display: &Display, taskbar: Taskbar, bar: Rect) -> Option<Gate> {
     {
         return None;
     }
-    let gate = foreground_gate(taskbar, display.screen);
+    let gate = foreground_gate(taskbar, display.screen, Gate::Blocked);
     gate.fresh().then_some(gate)
 }
 
@@ -448,7 +463,7 @@ fn is_taskbar_container(bar: Rect, bounds: Rect, class: &BSTR, role: UIA_CONTROL
 // These are notification states, not physical occupancy evidence. Only known
 // shell hosts can receive the narrow exception; the overlay is then placed in
 // the taskbar's own Z-order band, never over an occluding shell window.
-fn foreground_gate(taskbar: Taskbar, screen: Rect) -> Gate {
+fn foreground_gate(taskbar: Taskbar, screen: Rect, previous: Gate) -> Gate {
     // SAFETY: These are read-only shell/window queries with live output buffers.
     unsafe {
         let state = match SHQueryUserNotificationState() {
@@ -467,35 +482,40 @@ fn foreground_gate(taskbar: Taskbar, screen: Rect) -> Gate {
         let hwnd = GetForegroundWindow();
         if hwnd.is_invalid() {
             trace("foreground-hwnd-unavailable");
-            return decide(state, Foreground::Transition);
+            return after_focus_change(state, Foreground::Transition, previous);
         }
         let Some(bounds) =
             window_rect(hwnd).filter(|bounds| bounds.width() > 0 && bounds.height() > 0)
         else {
             trace("foreground-bounds-unavailable");
-            return decide(state, Foreground::Transition);
+            return after_focus_change(state, Foreground::Transition, previous);
         };
         let ordinary = Foreground::Regular {
             covers_monitor: bounds.contains(screen),
         };
-        let normal = decide(state, ordinary);
+        let normal = after_focus_change(state, ordinary, previous);
         // Fast path for ordinary windows. A XAML foreground may be Start or
         // Search even when notifications are accepted; its class only selects
         // whether to verify its protected executable, never grants an override.
         let mut class = [0u16; 64];
         let class_len = GetClassNameW(hwnd, &mut class).min(class.len() as i32) as usize;
-        let possible_host = class_len != 0
-            && [
-                w!("Windows.UI.Core.CoreWindow"),
-                w!("Windows.UI.Composition.DesktopWindowContentBridge"),
-                w!("Xaml_WindowedPopupClass"),
-            ]
-            .into_iter()
-            .any(|expected| class[..class_len] == *expected.as_wide());
+        let task_switcher = class[..class_len] == *w!("XamlExplorerHostIslandWindow").as_wide();
+        let possible_host = task_switcher
+            || class_len != 0
+                && [
+                    w!("Windows.UI.Core.CoreWindow"),
+                    w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+                    w!("Xaml_WindowedPopupClass"),
+                ]
+                .into_iter()
+                .any(|expected| class[..class_len] == *expected.as_wide());
         if normal == Gate::Normal && !possible_host {
             return normal;
         }
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            if normal == Gate::Blocked {
+                trace("gate-foreground-hidden-or-iconic");
+            }
             return normal;
         }
         let mut cloaked = 0u32;
@@ -508,18 +528,43 @@ fn foreground_gate(taskbar: Taskbar, screen: Rect) -> Gate {
         .is_err()
             || cloaked != 0
         {
+            if normal == Gate::Blocked {
+                trace("gate-foreground-cloaked-or-unavailable");
+            }
             return normal;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        // The desktop can span multiple monitors. Its full bounds are not a fullscreen app.
+        if pid != 0 && pid == taskbar.pid && bounds.contains(screen) {
+            let shell = GetShellWindow();
+            let mut shell_pid = 0;
+            GetWindowThreadProcessId(shell, Some(&mut shell_pid));
+            if shell_pid == pid
+                && (hwnd == shell
+                    || (class_is(hwnd, w!("WorkerW"))
+                        && FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None).is_ok()))
+                && GetForegroundWindow() == hwnd
+            {
+                trace("foreground-verified-desktop");
+                return decide(state, Foreground::Desktop);
+            }
         }
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         if monitor.is_invalid()
             || monitor != MonitorFromWindow(taskbar.hwnd(), MONITOR_DEFAULTTONEAREST)
         {
+            if normal == Gate::Blocked {
+                trace("gate-foreground-monitor-mismatch");
+            }
             return normal;
         }
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let local_explorer =
             pid != 0 && pid == taskbar.pid && GetAncestor(hwnd, GA_ROOTOWNER) == taskbar.hwnd();
+        if task_switcher && pid != 0 && pid == taskbar.pid && GetForegroundWindow() == hwnd {
+            trace("foreground-verified-task-switcher");
+            return decide(state, Foreground::TaskSwitcher);
+        }
         if (local_explorer && normal != Gate::Normal)
             || (!local_explorer && trusted_shell_window(hwnd))
         {
@@ -635,6 +680,8 @@ pub(super) fn trace(code: &'static str) {
     }) {
         return;
     }
+    #[cfg(debug_assertions)]
+    eprintln!("{code}");
     let text = super::wide(&format!("CodexUsageMonitor taskbar: {code}"));
     // SAFETY: text is a terminated buffer, valid for the synchronous call.
     unsafe { OutputDebugStringW(PCWSTR(text.as_ptr())) };
@@ -712,8 +759,16 @@ unsafe extern "system" fn event(
         } else {
             return;
         };
-        let moved_child = if message == WIDGET_DIRTY
-            && event_type == EVENT_OBJECT_LOCATIONCHANGE
+        let moved_child = if message == WIDGET_DIRTY && event_type == EVENT_OBJECT_REORDER {
+            LPARAM(-1)
+        } else if message == WIDGET_DIRTY
+            && matches!(
+                event_type,
+                EVENT_OBJECT_CREATE
+                    | EVENT_OBJECT_SHOW
+                    | EVENT_OBJECT_HIDE
+                    | EVENT_OBJECT_LOCATIONCHANGE
+            )
             && object == OBJID_WINDOW.0
             && hwnd != root
         {

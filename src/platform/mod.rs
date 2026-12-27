@@ -1,4 +1,5 @@
 mod autostart;
+mod corners;
 mod live;
 mod menu;
 mod monitor_manager;
@@ -356,6 +357,7 @@ pub fn run_tray(
             settings,
             refresh,
             renderer: None,
+            dashboard_edge: None,
             tokens,
             appearance,
             thresholds,
@@ -591,6 +593,7 @@ struct App {
     settings: HWND,
     refresh: HWND,
     renderer: Option<Renderer>,
+    dashboard_edge: Option<Window>,
     tokens: Tokens,
     appearance: ResolvedTheme,
     thresholds: Thresholds,
@@ -698,7 +701,11 @@ impl App {
                 WM_TIMER if wparam.0 == WIDGET_TIMER => self.tick_widget(),
                 WIDGET_DIRTY => {
                     if let Some(monitors) = &mut self.monitors {
-                        monitors.taskbar_changed(wparam.0, HWND(lparam.0 as *mut _));
+                        monitors.taskbar_changed(
+                            wparam.0,
+                            HWND(lparam.0 as *mut _),
+                            lparam.0 == -1,
+                        );
                     }
                 }
                 WIDGET_FOREGROUND => {
@@ -938,6 +945,9 @@ impl App {
         unsafe {
             self.showing = true;
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            if let Some(edge) = &self.dashboard_edge {
+                let _ = ShowWindow(edge.0, SW_SHOWNOACTIVATE);
+            }
             if activate {
                 let _ = SetForegroundWindow(self.hwnd);
                 let _ = SetFocus(Some(self.refresh));
@@ -953,6 +963,7 @@ impl App {
                 self.hover = Hover::Blocked;
             }
             self.showing = false;
+            self.dashboard_edge = None;
             if let Some(renderer) = &mut self.renderer {
                 renderer.reset_surface();
             }
@@ -1038,10 +1049,19 @@ impl App {
                 height,
                 SWP_NOACTIVATE,
             )?;
-            let diameter = px(dashboard.radius(mode) * 2, dpi);
-            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
-            if !region.is_invalid() && SetWindowRgn(self.hwnd, Some(region), true) == 0 {
-                let _ = DeleteObject(region.into());
+            let radius = px(dashboard.radius(mode), dpi);
+            self.dashboard_edge =
+                corners::dashboard(self.hwnd, bounds, radius, self.appearance.palette);
+            if let Some(edge) = &self.dashboard_edge {
+                if self.showing {
+                    let _ = ShowWindow(edge.0, SW_SHOWNOACTIVATE);
+                }
+            } else {
+                let region =
+                    CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+                if !region.is_invalid() && SetWindowRgn(self.hwnd, Some(region), true) == 0 {
+                    let _ = DeleteObject(region.into());
+                }
             }
             for (button, rect) in [self.settings, self.refresh]
                 .into_iter()
@@ -1978,14 +1998,24 @@ impl App {
         } else {
             (['↻' as u16], 18)
         };
-        // SAFETY: The HDC and RECT are supplied by WM_DRAWITEM, and the private brush is
-        // deleted after FillRect. The icon font is restored before deletion.
+        // SAFETY: WM_DRAWITEM supplies a live HDC and bounds. The icon font is restored before deletion.
         unsafe {
-            let brush = CreateSolidBrush(colorref(rgb));
-            if !brush.is_invalid() {
-                FillRect(item.hDC, &item.rcItem, brush);
-                let _ = DeleteObject(brush.into());
-            }
+            let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
+            corners::control(
+                item.hDC,
+                item.rcItem,
+                px(self.tokens.widget.radius, self.dpi),
+                px(self.tokens.borders.focus, self.dpi),
+                [
+                    self.appearance.palette.window,
+                    if focused {
+                        self.appearance.palette.accent
+                    } else {
+                        rgb
+                    },
+                    rgb,
+                ],
+            );
             let previous_mode = SetBkMode(item.hDC, TRANSPARENT);
             let previous_color = SetTextColor(item.hDC, colorref(self.appearance.palette.text));
             let font = CreateFontW(
@@ -2025,17 +2055,6 @@ impl App {
             SetTextColor(item.hDC, previous_color);
             if previous_mode > 0 {
                 SetBkMode(item.hDC, BACKGROUND_MODE(previous_mode as u32));
-            }
-            if item.itemState.0 & ODS_FOCUS.0 != 0 {
-                let focus = CreateSolidBrush(colorref(self.appearance.palette.accent));
-                if !focus.is_invalid() {
-                    let mut edge = item.rcItem;
-                    for _ in 0..px(2, self.dpi) {
-                        FrameRect(item.hDC, &edge, focus);
-                        let _ = InflateRect(&mut edge, -1, -1);
-                    }
-                    let _ = DeleteObject(focus.into());
-                }
             }
         }
     }

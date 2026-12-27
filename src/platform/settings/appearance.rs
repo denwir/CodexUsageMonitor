@@ -29,7 +29,7 @@ use crate::{
 use super::super::{colorref, menu::native::resolve_font, widget::Object};
 use super::{
     CHARTS, FOOTER, FORECAST, FORM_WIDTH, HISTORY, HISTORY_DEPENDENCY, NAV, PACE, SAVE, Section,
-    fit_window, history_dependency_text, wide,
+    fit_window, history_dependency_text, settings_size, wide,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -203,8 +203,7 @@ impl Appearance {
     }
 
     pub fn relayout(&self, hwnd: HWND) {
-        let _ = self.layout(hwnd);
-        self.redraw(hwnd);
+        let _ = self.fit_current(hwnd);
     }
 
     pub fn dismiss_dropdown(&self) -> bool {
@@ -246,9 +245,7 @@ impl Appearance {
                 }
             }
         }
-        self.layout(hwnd)?;
-        self.redraw(hwnd);
-        Ok(())
+        self.fit_current(hwnd)
     }
 
     fn apply_fonts(&self, fonts: &[Object; 5]) {
@@ -339,6 +336,15 @@ impl Appearance {
         Ok(())
     }
 
+    fn fit_current(&self, hwnd: HWND) -> Result<()> {
+        let mut bounds = RECT::default();
+        // SAFETY: hwnd is the live outer dialog and bounds is writable.
+        unsafe {
+            GetWindowRect(hwnd, &mut bounds)?;
+            self.fit_to_monitor(hwnd, GetDpiForWindow(hwnd), bounds)
+        }
+    }
+
     fn fit_to_monitor(&self, hwnd: HWND, monitor_dpi: u32, requested: RECT) -> Result<()> {
         // SAFETY: Monitor information and the requested rectangle belong to the live dialog.
         unsafe {
@@ -348,6 +354,12 @@ impl Appearance {
             };
             let target = MonitorFromRect(&requested, MONITOR_DEFAULTTONEAREST);
             GetMonitorInfoW(target, &mut monitor).ok()?;
+            let section = self.section.get();
+            let preview_width = if section.has_preview() {
+                self.preview.dimensions(self.form, section)[0]
+            } else {
+                FORM_WIDTH
+            };
             let (bounds, layout_dpi) = fit_window(
                 monitor.rcWork,
                 monitor_dpi,
@@ -355,7 +367,7 @@ impl Appearance {
                     x: requested.left,
                     y: requested.top,
                 }),
-                self.metrics.window_size,
+                settings_size(self.metrics, preview_width),
             )?;
             if self.dpi.get() != layout_dpi {
                 let next = fonts(&self.font_tokens, layout_dpi)?;
@@ -434,6 +446,7 @@ impl Appearance {
                 if height > 0 {
                     painter.frame(
                         scaled([x + 8, 54, FORM_WIDTH - 12, height - 58], dpi),
+                        palette.window,
                         palette.card,
                         palette.border,
                         px(self.card_radius, dpi),
@@ -453,6 +466,7 @@ impl Appearance {
                 };
                 painter.frame(
                     scaled(control.bounds, dpi),
+                    palette.card,
                     palette.control,
                     edge,
                     px(self.radius, dpi),
@@ -464,6 +478,7 @@ impl Appearance {
                 let card = scaled([x + 8, 54, width - 12, height - 58], dpi);
                 painter.frame(
                     card,
+                    palette.window,
                     palette.card,
                     palette.border,
                     px(self.card_radius, dpi),
@@ -512,7 +527,7 @@ impl Appearance {
             match control.kind {
                 Kind::Combo => {
                     painter.fill(bounds, palette.card);
-                    painter.frame(bounds, palette.control, edge, radius);
+                    painter.frame(bounds, palette.card, palette.control, edge, radius);
                     label.left += px(9, dpi);
                     label.right -= px(27, dpi);
                     let x = bounds.right - px(14, dpi);
@@ -550,28 +565,18 @@ impl Appearance {
                     } else {
                         palette.control
                     };
-                    painter.frame(mark, color, edge, px(3, dpi));
+                    let outline = if marked && enabled { color } else { edge };
+                    painter.frame(mark, palette.card, color, outline, px(3, dpi));
                     if marked {
-                        painter.line(
+                        super::super::corners::check_mark(
+                            dc,
+                            mark,
+                            color,
                             if enabled {
                                 palette.on_accent
                             } else {
                                 palette.secondary
                             },
-                            &[
-                                POINT {
-                                    x: x + px(3, dpi),
-                                    y: y + px(7, dpi),
-                                },
-                                POINT {
-                                    x: x + px(6, dpi),
-                                    y: y + px(10, dpi),
-                                },
-                                POINT {
-                                    x: x + px(11, dpi),
-                                    y: y + px(4, dpi),
-                                },
-                            ],
                         );
                     }
                     label.left = mark.right + px(7, dpi);
@@ -596,7 +601,7 @@ impl Appearance {
                     } else {
                         edge
                     };
-                    painter.frame(bounds, fill, border, radius);
+                    painter.frame(bounds, palette.window, fill, border, radius);
                     flags |= DT_CENTER;
                 }
                 Kind::Navigation(section) => {
@@ -610,7 +615,7 @@ impl Appearance {
                         } else {
                             palette.card
                         };
-                        painter.frame(row, palette.card, outline, radius);
+                        painter.frame(row, palette.window, palette.card, outline, radius);
                     }
                     if selected {
                         painter.frame(
@@ -620,6 +625,7 @@ impl Appearance {
                                 top: row.top + px(7, dpi),
                                 bottom: row.bottom - px(7, dpi),
                             },
+                            palette.card,
                             palette.accent,
                             palette.accent,
                             px(2, dpi),
@@ -642,8 +648,18 @@ impl Appearance {
             }
             painter.text(body, ink, label, text, flags);
             if focused && !matches!(control.kind, Kind::Combo | Kind::Navigation(_)) {
-                let _ = InflateRect(&mut label, -px(2, dpi), -px(3, dpi));
-                let _ = DrawFocusRect(dc, &label);
+                let mut focus = if control.kind == Kind::Check {
+                    bounds
+                } else {
+                    label
+                };
+                let horizontal = if control.kind == Kind::Check {
+                    0
+                } else {
+                    px(2, dpi)
+                };
+                let _ = InflateRect(&mut focus, -horizontal, -px(3, dpi));
+                let _ = DrawFocusRect(dc, &focus);
             }
         }
     }
@@ -762,22 +778,8 @@ impl Painter {
         }
     }
 
-    fn frame(&self, rect: RECT, fill: Rgb, border: Rgb, radius: i32) {
-        unsafe {
-            SelectObject(self.0, GetStockObject(DC_BRUSH));
-            SelectObject(self.0, GetStockObject(DC_PEN));
-            SetDCBrushColor(self.0, colorref(fill));
-            SetDCPenColor(self.0, colorref(border));
-            let _ = RoundRect(
-                self.0,
-                rect.left,
-                rect.top,
-                rect.right,
-                rect.bottom,
-                2 * radius,
-                2 * radius,
-            );
-        }
+    fn frame(&self, rect: RECT, backing: Rgb, fill: Rgb, border: Rgb, radius: i32) {
+        super::super::corners::control(self.0, rect, radius, 1, [backing, border, fill]);
     }
 
     fn line(&self, color: Rgb, points: &[POINT]) {
@@ -943,6 +945,13 @@ pub(super) unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     }
                     if matches!(code, BN_CLICKED | CBN_SELCHANGE | EN_CHANGE) {
                         let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    if state.section.get() == Section::Dashboard
+                        && ((id == super::preview::FULL + Section::Dashboard.index()
+                            && code == BN_CLICKED)
+                            || (id == super::POPUP_MODE && code == CBN_SELCHANGE))
+                    {
+                        let _ = state.fit_current(GetAncestor(hwnd, GA_ROOT));
                     }
                     if matches!(code, EN_SETFOCUS | EN_KILLFOCUS) {
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1142,6 +1151,15 @@ mod tests {
             );
             for section in Section::ALL {
                 appearance.select(hwnd, section).unwrap();
+                if section == Section::Dashboard {
+                    let full = GetDlgItem(
+                        Some(appearance.form),
+                        (super::super::preview::FULL + section.index()) as i32,
+                    )
+                    .unwrap();
+                    SendMessageW(full, BM_SETCHECK, Some(WPARAM(1)), None);
+                    appearance.fit_current(hwnd).unwrap();
+                }
                 let mut pane = RECT::default();
                 GetWindowRect(appearance.form, &mut pane).unwrap();
                 let dpi = appearance.dpi.get();
@@ -1153,16 +1171,12 @@ mod tests {
                     .filter(|control| control.page == Some(section))
                 {
                     let [x, y, width, height] = control.bounds;
-                    assert!(px(x + width, dpi) <= pane.right - pane.left);
+                    assert!(
+                        px(x + width, dpi) <= pane.right - pane.left,
+                        "{section:?} {:?} exceeds the form width",
+                        control.bounds
+                    );
                     assert!(px(y + height, dpi) <= pane.bottom - pane.top);
-                }
-                if section == Section::Dashboard {
-                    let full = GetDlgItem(
-                        Some(appearance.form),
-                        (super::super::preview::FULL + section.index()) as i32,
-                    )
-                    .unwrap();
-                    SendMessageW(full, BM_SETCHECK, Some(WPARAM(1)), None);
                 }
                 if section.has_preview() {
                     let [width, height] = appearance.preview.dimensions(appearance.form, section);
@@ -1171,6 +1185,7 @@ mod tests {
                 }
             }
 
+            appearance.select(hwnd, Section::Appearance).unwrap();
             let screen = GetDC(None);
             assert!(!screen.is_invalid());
             let dc = CreateCompatibleDC(Some(screen));
@@ -1183,7 +1198,11 @@ mod tests {
                 SendMessageW(save, WM_PRINTCLIENT, Some(WPARAM(dc.0 as usize)), None);
                 assert_eq!(GetPixel(dc, 10, 10), colorref(palette.accent));
                 SendMessageW(mode, WM_PRINTCLIENT, Some(WPARAM(dc.0 as usize)), None);
-                assert_eq!(GetPixel(dc, 10, 10), colorref(palette.control));
+                let dpi = appearance.dpi.get();
+                assert_eq!(
+                    GetPixel(dc, px(4, dpi), px(14, dpi)),
+                    colorref(palette.control)
+                );
                 appearance.draw_combo_item(&DRAWITEMSTRUCT {
                     hDC: dc,
                     hwndItem: theme,
