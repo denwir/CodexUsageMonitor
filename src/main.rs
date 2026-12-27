@@ -61,9 +61,7 @@ fn main() -> ExitCode {
     if tray || default_gui {
         #[cfg(windows)]
         {
-            if !tray {
-                codex_usage_monitor::platform::detach_console();
-            }
+            codex_usage_monitor::platform::detach_console();
             return match codex_usage_monitor::platform::run_tray(
                 config,
                 config_path,

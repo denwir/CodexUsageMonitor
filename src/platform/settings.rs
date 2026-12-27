@@ -101,6 +101,8 @@ const STALE: usize = 2144;
 const EXPIRY: usize = 2145;
 const TIMEOUT: usize = 2146;
 const HISTORY_DEPENDENCY: usize = 2147;
+const STARTUP_STATUS: usize = 2148;
+const STARTUP_SYNC: usize = 2149;
 const NAV: usize = 2200;
 
 const FORM_WIDTH: i32 = 340;
@@ -300,6 +302,16 @@ impl Dialog {
         // SAFETY: The UI owns the form and the buffer stays live for SetWindowTextW.
         unsafe {
             if let Ok(status) = GetDlgItem(Some(self.appearance.form), HISTORY_STATUS as i32) {
+                let text = wide(message);
+                let _ = SetWindowTextW(status, PCWSTR(text.as_ptr()));
+            }
+        }
+    }
+
+    pub fn set_startup_message(&self, message: &str) {
+        // SAFETY: The UI owns the form and the buffer remains valid throughout the call.
+        unsafe {
+            if let Ok(status) = GetDlgItem(Some(self.appearance.form), STARTUP_STATUS as i32) {
                 let text = wide(message);
                 let _ = SetWindowTextW(status, PCWSTR(text.as_ptr()));
             }
@@ -614,6 +626,29 @@ impl Dialog {
                         }
                     }
                     y += height;
+                    if field.id == AUTOSTART {
+                        control(
+                            w!("STATIC"),
+                            &wide(t(
+                                "Проверяем ярлык автозагрузки…",
+                                "Checking Startup shortcut…",
+                            )),
+                            STARTUP_STATUS,
+                            WINDOW_STYLE(SS_NOPREFIX.0),
+                            [x, y, FIELD_WIDTH, 56],
+                            Kind::Hint,
+                        )?;
+                        y += 60;
+                        control(
+                            w!("BUTTON"),
+                            &wide(t("Синхронизировать и применить", "Sync Startup and apply")),
+                            STARTUP_SYNC,
+                            WS_TABSTOP,
+                            [x, y, FIELD_WIDTH, 28],
+                            Kind::Button,
+                        )?;
+                        y += 36;
+                    }
                     if field.id == HISTORY {
                         control(
                             w!("STATIC"),
@@ -992,6 +1027,7 @@ unsafe extern "system" fn dialog_proc(
         WM_COMMAND if matches!(key.0 & 0xFFFF, APPLY | SAVE) => {
             (SAVE_SETTINGS, usize::from(key.0 & 0xFFFF == SAVE))
         }
+        WM_COMMAND if key.0 & 0xFFFF == STARTUP_SYNC => (SAVE_SETTINGS, 2),
         WM_COMMAND if key.0 & 0xFFFF == CANCEL => (CLOSE_SETTINGS, 1),
         WM_COMMAND if key.0 & 0xFFFF == RESET => (CLOSE_SETTINGS, 2),
         WM_COMMAND if key.0 & 0xFFFF == CLEAR_SAMPLES => (CLEAR_HISTORY, 0),
@@ -1056,6 +1092,18 @@ mod tests {
             .unwrap();
             let form = dialog.appearance.form;
             let item = |id| GetDlgItem(Some(form), id as i32).unwrap();
+            // Displaying a real registration status must not alter the requested
+            // autostart preference, and the repair button must be available.
+            let status = item(STARTUP_STATUS);
+            dialog.set_startup_message("fixture: missing");
+            let mut buffer = [0u16; 64];
+            let count = GetWindowTextW(status, &mut buffer) as usize;
+            assert_eq!(
+                String::from_utf16_lossy(&buffer[..count]),
+                "fixture: missing"
+            );
+            assert!(IsWindowEnabled(item(STARTUP_SYNC)).as_bool());
+            assert!(!dialog.read(&config).unwrap().general.autostart);
             let history = item(HISTORY);
             let clear = item(CLEAR_SAMPLES);
             let hint = item(HISTORY_DEPENDENCY);
