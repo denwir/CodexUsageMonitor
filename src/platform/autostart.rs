@@ -9,6 +9,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS},
+        Globalization::{CSTR_EQUAL, CompareStringOrdinal},
+        Storage::FileSystem::GetLongPathNameW,
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ},
             Registry::{
@@ -342,11 +344,43 @@ fn target_matches(
         link.GetArguments(&mut actual)
             .map_err(|error| error.to_string())?;
     }
-    Ok(without_nul(&target)
-        .iter()
-        .copied()
-        .eq(exe.as_os_str().encode_wide())
+    Ok(same_executable(without_nul(&target), exe)
         && without_nul(&actual) == without_nul(&arguments(config, portable)))
+}
+
+// Shell links may store a normalized (long) DOS path while the process
+// was invoked with a short name. Only expand the known current executable;
+// do not open or resolve a shortcut's potentially stale/network target.
+fn same_executable(actual: &[u16], expected: &Path) -> bool {
+    fn normalize_prefix(path: &[u16]) -> Vec<u16> {
+        let unc: Vec<_> = r"\\?\UNC\".encode_utf16().collect();
+        let verbatim: Vec<_> = r"\\?\".encode_utf16().collect();
+        if let Some(rest) = path.strip_prefix(&unc[..]) {
+            return r"\\".encode_utf16().chain(rest.iter().copied()).collect();
+        }
+        if let Some(rest) = path.strip_prefix(&verbatim[..]) {
+            // Only convert a verbatim DOS drive path, not a device namespace.
+            if rest.len() >= 3 && rest[1] == b':' as u16 && rest[2] == b'\\' as u16 {
+                return rest.to_vec();
+            }
+        }
+        path.to_vec()
+    }
+    let actual = normalize_prefix(actual);
+    let expected = wide_path(expected);
+    let matches = |expected: &[u16]| {
+        let expected = normalize_prefix(expected);
+        // SAFETY: CompareStringOrdinal reads two live counted UTF-16 buffers.
+        !actual.is_empty()
+            && unsafe { CompareStringOrdinal(&actual, &expected, true) == CSTR_EQUAL }
+    };
+    if matches(without_nul(&expected)) {
+        return true;
+    }
+    let mut long = vec![0; 32_768];
+    // SAFETY: The expected path is terminated and long is a writable buffer.
+    let len = unsafe { GetLongPathNameW(PCWSTR(expected.as_ptr()), Some(&mut long)) } as usize;
+    len > 0 && len < long.len() && matches(&long[..len])
 }
 
 pub(super) struct Change {
@@ -600,15 +634,36 @@ mod tests {
             registration(temp.path(), &exe, &config, true),
             Registration::Current
         );
-        let relocated = temp.path().join("relocated.exe");
+        let moved = tempfile::tempdir().unwrap();
+        let relocated = moved.path().join("relocated.exe");
         // Reading a shortcut never resolves its previous target. A different running
         // EXE with the same configuration is a repairable registration.
-        fs::write(&relocated, b"fixture").unwrap();
+        fs::copy(&exe, &relocated).unwrap();
         assert_eq!(
             registration(temp.path(), &relocated, &config, true),
             Registration::Outdated
         );
         set_test_link(temp.path(), &relocated, &config, true, true).unwrap();
+        // Print only synthetic paths/arguments on an unexpected runner result.
+        let (moved_link, moved_disk) = load_link(&target, &config).unwrap();
+        let mut actual = vec![0; 32_768];
+        let mut args = vec![0; 32_768];
+        unsafe {
+            moved_link
+                .GetPath(&mut actual, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+                .unwrap();
+            moved_link.GetArguments(&mut args).unwrap();
+        }
+        assert!(
+            same_executable(without_nul(&actual), &relocated),
+            "target {:?} expected {:?}",
+            OsString::from_wide(without_nul(&actual)),
+            relocated
+        );
+        assert_eq!(without_nul(&args), without_nul(&arguments(&config, true)));
+        drop(moved_disk);
+        drop(moved_link);
+
         assert_eq!(
             registration(temp.path(), &relocated, &config, true),
             Registration::Current
