@@ -8,7 +8,7 @@ from pathlib import Path,PurePosixPath
 import pair as s
 if not (os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_OS")=="Windows"
     and os.environ.get("GITHUB_REPOSITORY")=="denwir/CodexUsageMonitor"
-    and os.environ.get("GITHUB_REF")=="refs/heads/bench/perf-recovery-20261228"
+    and os.environ.get("GITHUB_REF")=="refs/heads/bench/perf-recovery-resize-20261228"
     and (os.environ.get("ImageVersion") or os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted")):
     raise RuntimeError("Only the disposable hosted recovery benchmark runner is allowed")
 BASE=s.BASE_EXE; ZIP=s.PATCH_EXE; PIN=json.loads(s.MANIFEST.read_text("utf-8"))
@@ -129,14 +129,18 @@ def resize_save(p,cfg):
         controls=until(lambda:(z if set(z:=children(d,{2136,2131},p.pid))=={2136,2131} else None),5)
         if not controls:return meta|{"reason":"owned Widget Size/Save controls missing"}
         combo,sv=controls[2136],controls[2131]
-        old=send(combo,0x147);new=1 if old==0 else 0
+        old=send(combo,0x147);new=2 if old!=2 else 0
+        before_config_sha=s.sha(cfg.read_bytes())
+        meta.update(old_selection=old,requested_selection=new)
         if send(combo,0x14e,new)!=new or send(combo,0x147)!=new:return meta|{"reason":"native size selection did not change"}
         ph=parent(combo)
         if not ph or s.proc_of(ph)!=p.pid:return meta|{"reason":"combo parent unverified"}
         s.post(ph,0x111,(1<<16)|2136,combo)
         if not s.post(sv,0xf5,0,0) or not until(lambda:not dialog(p),18):return meta|{"reason":"settings Save did not close"}
         saved=tomllib.loads(cfg.read_text("utf-8-sig"))
-        if saved.get("ui",{}).get("widget",{}).get("size")!=("medium" if new==1 else "small"):return meta|{"reason":"size not persisted"}
+        actual=saved.get("ui",{}).get("widget",{}).get("size","medium")
+        meta.update(actual_saved_size=actual,config_bytes_changed=s.sha(cfg.read_bytes())!=before_config_sha)
+        if actual!=("large" if new==2 else "small") or not meta["config_bytes_changed"]:return meta|{"reason":"explicit non-default size not persisted"}
         assert saved["ui"]["mode"]=="auto" and saved["history"]["enabled"] is False
         return {"attempted":True,"verified":True,"old_selection":old,"new_selection":new,"saved_size":saved["ui"]["widget"]["size"],
                 "widget_visible_after_save":bool(until(lambda:widget(p)["visible"],10))}
@@ -218,7 +222,7 @@ def main():
         order=LABELS if REP==1 else list(reversed(LABELS))
         for label in order:
             report["trials"][label]={}
-            for case in ("implicit_default","portable_nondefault","offline"):
+            for case in ("portable_nondefault",):
                 try:r=trial(label,BASE if label=="baseline" else candidate,case,fix,sentinel)
                 except Exception as e:r={"error":type(e).__name__+": "+str(e)}
                 report["trials"][label][case]=r
@@ -231,8 +235,9 @@ def main():
                 if case!="offline" and (not valid_cold(r.get("restart",{})) or not r.get("restart_same_config") or r.get("restart_shutdown")!={"exit_code":0,"instance_gone":True}):
                     errors.append(pre+"/restart")
         b=report["trials"]["baseline"]["portable_nondefault"];p=report["trials"]["candidate"]["portable_nondefault"]
-        if b.get("resize_save",{}).get("verified") and not (p.get("resize_save",{}).get("verified") and p["resize_save"].get("widget_visible_after_save")):
-            errors.append("candidate/resize regression")
+        for label,r in (("baseline",b),("candidate",p)):
+            if not (r.get("resize_save",{}).get("verified") and r["resize_save"].get("widget_visible_after_save")):
+                errors.append(label+"/explicit native resize not verified")
         if b.get("fullscreen",{}).get("verified") and not p.get("fullscreen",{}).get("verified"):
             errors.append("candidate/fullscreen recovery regression")
     except Exception as e:errors.append(type(e).__name__+": "+str(e))

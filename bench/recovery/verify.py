@@ -2,7 +2,7 @@
 import ast,hashlib,json,os,struct,subprocess,sys
 from pathlib import Path
 assert os.environ.get("GITHUB_REPOSITORY")=="denwir/CodexUsageMonitor"
-assert os.environ.get("GITHUB_REF")=="refs/heads/bench/perf-recovery-20261228"
+assert os.environ.get("GITHUB_REF")=="refs/heads/bench/perf-recovery-resize-20261228"
 manifest=json.loads(Path("harness/bench/recovery/pinned.json").read_text("utf-8"))
 for src in ("pair.py","functional.py"):
     ast.parse((Path("harness/bench/recovery")/src).read_text("utf-8"), filename=src)

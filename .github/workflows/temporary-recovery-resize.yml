@@ -1,0 +1,68 @@
+name: Disposable explicit native resize and restart verification
+on:
+  push:
+    branches: ['bench/perf-recovery-resize-20261228']
+    paths: ['bench/recovery/resize-pins.json']
+permissions:
+  contents: read
+jobs:
+  explicit-native-resize:
+    if: github.repository == 'denwir/CodexUsageMonitor'
+    runs-on: windows-2025
+    timeout-minutes: 24
+    steps:
+      - name: Fetch exact public source refs without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          public_checkout() {
+            local dir="$1" sha="$2"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            git init -q "$dir"
+            git -C "$dir" -c credential.helper= -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/denwir/CodexUsageMonitor.git "$sha"
+            git -C "$dir" -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+          }
+          public_checkout harness "$GITHUB_SHA"
+          public_checkout before a4230e232ddb16e31d2ca5f410bc540590dfd5ef
+          public_checkout after 04f2d869613e984bf951f5a90358821f2972c889
+      - name: Setup pinned MSVC toolchain
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default 1.100.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc -vV
+          cargo -V
+      - name: Verify identical locked build inputs and exact refs
+        run: python harness/bench/recovery/verify.py
+      - name: Baseline release build
+        working-directory: before
+        run: cargo build --locked --release
+      - name: Exact candidate MSVC release build
+        working-directory: after
+        run: cargo build --locked --release
+      - name: Verify source hashes, release PE x64 and SHA256
+        run: python harness/bench/recovery/verify.py --built
+      - name: Validate release metadata
+        working-directory: after
+        run: python -c "import tomllib, subprocess, sys; v=tomllib.load(open('Cargo.toml','rb'))['package']['version']; subprocess.check_call([sys.executable,'scripts/check-release-version.py','v'+v])"
+      - name: Package actual standalone portable distribution (not a release)
+        working-directory: after
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/package-release.ps1 -Tag "v$version" -Executable ./target/release/codex-usage-monitor.exe -OutputDirectory ./dist
+          if (!(Test-Path "dist/CodexUsageMonitor-v$version-windows-x64.zip")) { throw "package missing" }
+      - name: Cold startup, full restart, native resize/Save and offline probe of extracted package
+        working-directory: harness
+        run: python -u bench/recovery/functional.py 1 ../before/target/release/codex-usage-monitor.exe ../after/dist/CodexUsageMonitor-v0.4.2-windows-x64.zip bench/recovery/pinned.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: recovery-explicit-native-resize
+          path: harness/bench-output/functional-rep1.json
+          if-no-files-found: warn
+          retention-days: 7

@@ -483,7 +483,7 @@ def main():
     global host
     if not (os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_OS")=="Windows"
             and os.environ.get("GITHUB_REPOSITORY")=="denwir/CodexUsageMonitor"
-            and os.environ.get("GITHUB_REF")=="refs/heads/bench/perf-recovery-20261228"
+            and os.environ.get("GITHUB_REF")=="refs/heads/bench/perf-recovery-resize-20261228"
             and (os.environ.get("ImageVersion") or os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted")):
         raise RuntimeError("only the approved disposable GitHub runner/benchmark branch is supported")
     pin=json.loads(MANIFEST.read_text("utf-8"))
