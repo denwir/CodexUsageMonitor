@@ -509,11 +509,7 @@ impl Renderer {
                 1.0,
                 None,
             );
-            let heading_right = if compact {
-                width - 64.0
-            } else {
-                width - padding - 84.0
-            };
+            let heading_right = width - padding - 84.0;
             surface.text(
                 "Codex Usage",
                 &self.title,
@@ -707,8 +703,7 @@ impl Renderer {
     ) {
         let locale = frame.locale;
         let palette = frame.palette;
-        let compact = frame.mode == DashboardMode::Compact;
-        let top = height - if compact { 49.0 } else { 40.0 };
+        let top = height - 49.0;
         // SAFETY: The footer only uses the current target and brush during their draw pass.
         unsafe {
             surface.brush.SetColor(&color(palette.border));
@@ -716,61 +711,29 @@ impl Renderer {
                 &rect(padding, top, width - padding, top + 1.0),
                 &surface.brush,
             );
-            let last = frame.view.last_success.map(|time| date_label(time, locale));
-            if compact {
-                surface.status_dot(point(padding + 3.0, top + 19.0), frame.status_color());
-                let status = frame.view.last_success.map_or_else(
-                    || frame.status.to_owned(),
-                    |time| {
-                        let age = frame.now.duration_since(time).unwrap_or_default().as_secs();
-                        format!(
-                            "{} · {age} {}",
-                            frame.status,
-                            local(locale, "с назад", "s ago")
-                        )
-                    },
-                );
+            surface.status_dot(point(padding + 3.0, top + 19.0), frame.status_color());
+            let status = frame.view.last_success.map_or_else(
+                || frame.status.to_owned(),
+                |time| {
+                    let age = frame.now.duration_since(time).unwrap_or_default().as_secs();
+                    format!(
+                        "{} · {age} {}",
+                        frame.status,
+                        local(locale, "с назад", "s ago")
+                    )
+                },
+            );
+            surface.text(
+                &status,
+                &self.footer,
+                rect(padding + 12.0, top + 5.0, width - padding, top + 33.0),
+                palette.secondary,
+            );
+            if let Some(history) = frame.history {
                 surface.text(
-                    &status,
+                    history,
                     &self.footer,
-                    rect(padding + 12.0, top + 5.0, width - 50.0, top + 33.0),
-                    palette.secondary,
-                );
-                if let Some(history) = frame.history {
-                    surface.text(
-                        history,
-                        &self.footer,
-                        rect(padding + 12.0, top + 26.0, width - 50.0, top + 45.0),
-                        palette.secondary,
-                    );
-                }
-            } else {
-                let source = if let Some(snapshot) = frame.view.snapshot {
-                    snapshot.source
-                } else {
-                    "App Server"
-                };
-                let source = match source {
-                    "codex-app-server" => "App Server",
-                    "mock" => local(locale, "Демонстрационные данные", "Demo data"),
-                    other => other,
-                };
-                let status = format!("{source} · {}", frame.status);
-                let last = format!(
-                    "{} · {}",
-                    local(locale, "Обновлено", "Last update"),
-                    last.as_deref().unwrap_or("—")
-                );
-                surface.text(
-                    &status,
-                    &self.footer,
-                    rect(padding, top + 3.0, width - padding, top + 20.0),
-                    palette.secondary,
-                );
-                surface.text(
-                    &last,
-                    &self.footer,
-                    rect(padding, top + 19.0, width - padding, top + 37.0),
+                    rect(padding + 12.0, top + 26.0, width - padding, top + 45.0),
                     palette.secondary,
                 );
             }
