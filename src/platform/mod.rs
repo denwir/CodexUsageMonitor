@@ -53,6 +53,7 @@ use crate::{
         Config, ConfigIssue, ConfigRecovery, DashboardMode, Locale, Mode, MonitorMode,
         ProviderConfig, Theme, UiConfig,
     },
+    dashboard_cache::DashboardCache,
     domain::{
         clock::{Clock, SystemClock},
         notifications::{Crossings, SmartAlerts},
@@ -356,7 +357,7 @@ pub fn run_tray(
             hwnd,
             settings,
             refresh,
-            renderer: None,
+            renderer: DashboardCache::cold(),
             dashboard_edge: None,
             tokens,
             appearance,
@@ -592,7 +593,7 @@ struct App {
     hwnd: HWND,
     settings: HWND,
     refresh: HWND,
-    renderer: Option<Renderer>,
+    renderer: DashboardCache<Renderer>,
     dashboard_edge: Option<Window>,
     tokens: Tokens,
     appearance: ResolvedTheme,
@@ -696,6 +697,8 @@ impl App {
                     self.refresh_if_due();
                     if self.showing {
                         self.invalidate();
+                    } else {
+                        self.renderer.release_if_idle(Instant::now);
                     }
                 }
                 WM_TIMER if wparam.0 == WIDGET_TIMER => self.tick_widget(),
@@ -768,7 +771,7 @@ impl App {
                         let _ = surface.set_palette(&self.tokens, self.appearance.palette);
                     }
                     self.dpi = GetDpiForWindow(self.hwnd).max(96);
-                    if let Some(renderer) = &mut self.renderer {
+                    if let Some(renderer) = self.renderer.get_mut() {
                         renderer.reset_surface();
                     }
                     let _ = self.update_tray(false);
@@ -936,9 +939,16 @@ impl App {
 
     fn show_popup(&mut self, activate: bool) -> Result<()> {
         self.refresh_if_due();
-        self.position()?;
-        if self.renderer.is_none() {
-            self.renderer = Some(Renderer::new(&self.tokens, &self.locale)?);
+        // Only a successful show cancels the grace period. Positioning can allocate
+        // a separate border HWND; don't retain it if opening the hidden popup fails.
+        if let Err(error) = self.position().and_then(|()| {
+            self.renderer
+                .show(|| Renderer::new(&self.tokens, &self.locale))
+        }) {
+            if !self.showing {
+                self.dashboard_edge = None;
+            }
+            return Err(error);
         }
         self.update_title();
         // SAFETY: The UI thread owns the window and its controls.
@@ -964,9 +974,7 @@ impl App {
             }
             self.showing = false;
             self.dashboard_edge = None;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.reset_surface();
-            }
+            self.renderer.hide(Instant::now(), Renderer::reset_surface);
             // SAFETY: The window is owned by the UI thread.
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -1078,7 +1086,7 @@ impl App {
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 )?;
             }
-            if let Some(renderer) = &mut self.renderer {
+            if let Some(renderer) = self.renderer.get_mut() {
                 renderer.reset_surface();
             }
         }
@@ -1686,10 +1694,14 @@ impl App {
 
     fn apply_settings(&mut self, config: Config) {
         if self.config.ui.locale != config.ui.locale {
-            if self.renderer.is_some()
+            if !self.showing {
+                // Invalidate stale language-specific formats without building
+                // replacements for a hidden Dashboard.
+                self.renderer = DashboardCache::cold();
+            } else if let Some(current) = self.renderer.get_mut()
                 && let Ok(renderer) = Renderer::new(&self.tokens, &config.ui.locale)
             {
-                self.renderer = Some(renderer);
+                *current = renderer;
             }
             // SAFETY: All windows are live and the title buffers remain valid during the calls.
             unsafe {
@@ -1957,7 +1969,7 @@ impl App {
             if GetClientRect(self.hwnd, &mut client).is_ok()
                 && client.right > 0
                 && client.bottom > 0
-                && let Some(renderer) = &mut self.renderer
+                && let Some(renderer) = self.renderer.get_mut()
             {
                 let now = SystemClock.now();
                 let view = usage_view(&self.update, &self.config.provider, now.monotonic);

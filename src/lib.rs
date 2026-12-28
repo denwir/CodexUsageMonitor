@@ -1,5 +1,7 @@
 pub mod analytics;
 pub mod config;
+#[cfg(any(windows, test))]
+mod dashboard_cache;
 pub mod domain;
 #[cfg(any(windows, test))]
 mod history;

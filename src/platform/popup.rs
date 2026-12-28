@@ -1409,7 +1409,7 @@ mod tests {
     fn native_dc_draws_all_dashboard_modes_in_both_palettes() {
         let tokens = Tokens::load().unwrap();
         let locale = Locale::Russian;
-        let mut renderer = Renderer::new(&tokens, &locale).unwrap();
+        let mut cache = super::super::DashboardCache::cold();
         let utc = 1_800_000_000;
         let now = UNIX_EPOCH + Duration::from_secs(utc as u64);
         let window = |remaining, seconds| LimitWindow {
@@ -1447,6 +1447,8 @@ mod tests {
             }),
         };
         for palette in [tokens.themes.dark, tokens.themes.light] {
+            cache.show(|| Renderer::new(&tokens, &locale)).unwrap();
+            let renderer = cache.get_mut().unwrap();
             for mode in [DashboardMode::Compact, DashboardMode::Standard] {
                 let (width, height) = tokens.dashboard.size(mode);
                 // SAFETY: The DC and its selected bitmap are private, 32-bit test resources.
@@ -1514,6 +1516,12 @@ mod tests {
                     })));
                 }
             }
+            // The light pass must recreate the renderer and produce correct native
+            // pixels after a full idle release, not merely reuse the dark surface.
+            let now = Instant::now();
+            cache.hide(now, Renderer::reset_surface);
+            cache.release_if_idle(|| now + Duration::from_secs(60));
+            assert!(cache.get_mut().is_none());
         }
     }
 
