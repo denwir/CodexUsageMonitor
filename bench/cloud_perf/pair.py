@@ -464,6 +464,15 @@ def run_case(label,binary,fixture,sentinel):
             try:proc.wait(timeout=4)
             except S.TimeoutExpired:proc.kill();proc.wait(timeout=3)
         meta["final_exit_code"]=proc.returncode
+        # The synthetic provider should exit when its owned stdio closes.
+        children={(r["pid"],r["start100"]) for r in detail if r["case"]==label and not r["root"]}
+        def still_present(p,birth):
+            m=metrics(p)
+            return m is not None and m["start100"]==birth
+        deadline=time.perf_counter()+2
+        while children and any(still_present(*x) for x in children) and time.perf_counter()<deadline:
+            time.sleep(.1)
+        meta["observed_live_descendants_after_exit"]=sum(still_present(*x) for x in children)
         print("CASEMETA "+label+" "+json.dumps({k:v for k,v in meta.items() if k!="shell_trials"},separators=(",",":")),flush=True)
 
 def save():
@@ -510,6 +519,7 @@ def main():
                     and 299<=s.get("span_sec",0)<=302):
                 errs.append(label+"/"+phase)
         if len(m.get("dashboard_openings",[]))!=11:errs.append(label+"/openings")
+        if m.get("final_exit_code")!=0 or m.get("observed_live_descendants_after_exit")!=0:errs.append(label+"/shutdown")
     print("VALIDATION_ISSUES",errs);return bool(errs)
 if __name__=="__main__":
     try: failed=main()
