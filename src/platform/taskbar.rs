@@ -70,7 +70,7 @@ impl Taskbar {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Geometry {
     pub taskbar: Taskbar,
     pub screen: Rect,
@@ -126,6 +126,7 @@ impl Geometry {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct MonitorScan {
     pub display: Display,
     pub geometry: Option<Geometry>,
@@ -163,11 +164,7 @@ impl Scanner {
                     if request.discover || topology.is_empty() {
                         topology = monitors::discover();
                     }
-                    let displays = scan_displays(
-                        &topology,
-                        request.secondary,
-                        automation.as_ref().map(|(_, uia)| uia),
-                    );
+                    let displays = scan_displays(&topology, request.secondary, automation.as_ref());
                     if publish
                         .send(Scan {
                             generation: request.generation,
@@ -196,7 +193,7 @@ impl Scanner {
 fn scan_displays(
     topology: &[Display],
     secondary: bool,
-    automation: Option<&IUIAutomation>,
+    automation: Option<&ScanAutomation>,
 ) -> Vec<MonitorScan> {
     let primary = primary_taskbar();
     let candidates = if secondary {
@@ -296,28 +293,23 @@ fn class_is(hwnd: HWND, class: windows::core::PCWSTR) -> bool {
     }
 }
 
-fn automation() -> Option<(Apartment, IUIAutomation)> {
+// These describe which data to request, never yesterday's UIA elements or property
+// values. Keep them on their creating MTA; each measurement still fetches a live tree.
+struct ScanAutomation {
+    automation: IUIAutomation,
+    cache: IUIAutomationCacheRequest,
+    condition: IUIAutomationCondition,
+    // Struct fields drop in declaration order: release all COM references before uninit.
+    _apartment: Apartment,
+}
+
+fn automation() -> Option<ScanAutomation> {
     // SAFETY: This is a windowless worker and COM objects never leave its apartment.
     unsafe {
         RoInitialize(RO_INIT_MULTITHREADED).ok()?;
         let apartment = Apartment;
         let automation: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        Some((apartment, automation))
-    }
-}
-
-fn scan(automation: &IUIAutomation, display: &Display, taskbar: Taskbar) -> Option<Geometry> {
-    // SAFETY: No pointers cross threads. Native geometry is copied before sending a snapshot.
-    unsafe {
-        let hwnd = taskbar.hwnd();
-        let bar = window_rect(hwnd)?;
-        let dpi = GetDpiForWindow(hwnd);
-        if dpi == 0 {
-            return None;
-        }
-        let initial_gate = eligible(display, taskbar, bar)?;
-        let root = automation.ElementFromHandle(hwnd).ok()?;
         let cache = automation.CreateCacheRequest().ok()?;
         cache
             .SetAutomationElementMode(AutomationElementMode_None)
@@ -331,11 +323,33 @@ fn scan(automation: &IUIAutomation, display: &Display, taskbar: Taskbar) -> Opti
         ] {
             cache.AddProperty(property).ok()?;
         }
+        let condition = automation.CreateTrueCondition().ok()?;
+        Some(ScanAutomation {
+            automation,
+            cache,
+            condition,
+            _apartment: apartment,
+        })
+    }
+}
+
+fn scan(automation: &ScanAutomation, display: &Display, taskbar: Taskbar) -> Option<Geometry> {
+    // SAFETY: No pointers cross threads. Native geometry is copied before sending a snapshot.
+    unsafe {
+        let hwnd = taskbar.hwnd();
+        let bar = window_rect(hwnd)?;
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 {
+            return None;
+        }
+        let initial_gate = eligible(display, taskbar, bar)?;
+        let root = automation.automation.ElementFromHandle(hwnd).ok()?;
+        trace("scan-uia-tree");
         let nodes = root
             .FindAllBuildCache(
                 TreeScope_Descendants,
-                &automation.CreateTrueCondition().ok()?,
-                &cache,
+                &automation.condition,
+                &automation.cache,
             )
             .ok()?;
         let count = nodes.Length().ok()?;
@@ -369,11 +383,20 @@ fn scan(automation: &IUIAutomation, display: &Display, taskbar: Taskbar) -> Opti
                 }
                 continue;
             }
-            let class = node.CachedClassName().ok()?;
-            if is_taskbar_container(bar, bounds, &class, role) {
-                continue;
-            }
-            if class == "Taskbar.TaskListButtonAutomationPeer" && role == UIA_ButtonControlTypeId {
+            let class = if role == UIA_PaneControlTypeId || role == UIA_ButtonControlTypeId {
+                let class = node.CachedClassName().ok()?;
+                if is_taskbar_container(bar, bounds, &class, role) {
+                    continue;
+                }
+                Some(class)
+            } else {
+                None
+            };
+            if role == UIA_ButtonControlTypeId
+                && class
+                    .as_ref()
+                    .is_some_and(|s| *s == "Taskbar.TaskListButtonAutomationPeer")
+            {
                 if !bar.contains(bounds) {
                     return None;
                 }
@@ -383,8 +406,8 @@ fn scan(automation: &IUIAutomation, display: &Display, taskbar: Taskbar) -> Opti
                     right: previous.right.max(bounds.right),
                     bottom: previous.bottom.max(bounds.bottom),
                 }));
-            } else if class == "TrayNotifyWnd"
-                && role == UIA_PaneControlTypeId
+            } else if role == UIA_PaneControlTypeId
+                && class.as_ref().is_some_and(|s| *s == "TrayNotifyWnd")
                 && (tray.replace(bounds).is_some() || !bar.contains(bounds))
             {
                 return None;
@@ -733,31 +756,34 @@ unsafe extern "system" fn event(
 ) {
     // SAFETY: This callback runs out of context, sends only a scalar window message, and never unwinds.
     unsafe {
-        let root = GetAncestor(hwnd, GA_ROOT);
-        let (message, source) = if event_type == EVENT_SYSTEM_FOREGROUND {
-            (WIDGET_FOREGROUND, 0)
-        } else if !hwnd.is_invalid()
-            && matches!(
-                event_type,
-                EVENT_OBJECT_CREATE
-                    | EVENT_OBJECT_DESTROY
-                    | EVENT_OBJECT_SHOW
-                    | EVENT_OBJECT_HIDE
-                    | EVENT_OBJECT_REORDER
-                    | EVENT_OBJECT_LOCATIONCHANGE
-            )
-            && (object == OBJID_WINDOW.0 || object == OBJID_CLIENT.0)
-            && (class_is(root, TASKBAR_CLASS) || class_is(root, SECONDARY_CLASS))
-        {
-            (WIDGET_DIRTY, root.0 as usize)
-        } else if event_type == EVENT_OBJECT_LOCATIONCHANGE
-            && !hwnd.is_invalid()
-            && object == OBJID_WINDOW.0
-            && hwnd == GetForegroundWindow()
-        {
-            (WIDGET_FOREGROUND, 0)
+        let (message, root) = if event_type == EVENT_SYSTEM_FOREGROUND {
+            (WIDGET_FOREGROUND, HWND::default())
         } else {
-            return;
+            if hwnd.is_invalid()
+                || !matches!(
+                    event_type,
+                    EVENT_OBJECT_CREATE
+                        | EVENT_OBJECT_DESTROY
+                        | EVENT_OBJECT_SHOW
+                        | EVENT_OBJECT_HIDE
+                        | EVENT_OBJECT_REORDER
+                        | EVENT_OBJECT_LOCATIONCHANGE
+                )
+                || (object != OBJID_WINDOW.0 && object != OBJID_CLIENT.0)
+            {
+                return;
+            }
+            let root = GetAncestor(hwnd, GA_ROOT);
+            if class_is(root, TASKBAR_CLASS) || class_is(root, SECONDARY_CLASS) {
+                (WIDGET_DIRTY, root)
+            } else if event_type == EVENT_OBJECT_LOCATIONCHANGE
+                && object == OBJID_WINDOW.0
+                && hwnd == GetForegroundWindow()
+            {
+                (WIDGET_FOREGROUND, HWND::default())
+            } else {
+                return;
+            }
         };
         let moved_child = if message == WIDGET_DIRTY && event_type == EVENT_OBJECT_REORDER {
             LPARAM(-1)
@@ -777,7 +803,7 @@ unsafe extern "system" fn event(
             LPARAM(0)
         };
         if let Ok(owner) = FindWindowW(CLASS, None) {
-            let _ = PostMessageW(Some(owner), message, WPARAM(source), moved_child);
+            let _ = PostMessageW(Some(owner), message, WPARAM(root.0 as usize), moved_child);
         }
     }
 }
@@ -918,7 +944,7 @@ mod tests {
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap();
         }
-        let (_apartment, automation) = automation().expect("UIA apartment");
+        let automation = automation().expect("UIA apartment");
         let geometry = scan_displays(&monitors::discover(), false, Some(&automation))
             .into_iter()
             .find(|monitor| monitor.display.primary)

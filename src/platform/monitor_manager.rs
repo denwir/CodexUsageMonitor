@@ -23,6 +23,10 @@ use crate::{
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
 const GEOMETRY_INTERVAL: Duration = Duration::from_millis(600);
+// A stable layout is still periodically remeasured, including XAML peers that might
+// not raise a WinEvent. Never change the hard deadline for input/visual freshness.
+const STABLE_INTERVAL: Duration = Duration::from_millis(900);
+const FAST_SCAN: Duration = Duration::from_millis(120);
 const TOPOLOGY_INTERVAL: Duration = Duration::from_secs(15);
 const RECOVERY_INTERVAL: Duration = Duration::from_millis(60);
 const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
@@ -30,6 +34,15 @@ const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
 fn recovery_scan(now: Instant, until: Instant) -> Option<Instant> {
     let next = now + RECOVERY_INTERVAL;
     (next < until).then_some(next)
+}
+
+fn allow_backoff(
+    observed: bool,
+    uninterrupted: bool,
+    same_layout: bool,
+    latency: Duration,
+) -> bool {
+    observed && uninterrupted && same_layout && latency <= FAST_SCAN
 }
 
 pub(super) struct WidgetFrame {
@@ -48,8 +61,9 @@ pub(super) struct MonitorInfo {
 pub(super) struct Manager {
     owner: HWND,
     scanner: Scanner,
-    _hooks: Option<[Hook; 2]>,
+    hooks: Option<[Hook; 2]>,
     pending: bool,
+    undisturbed: bool,
     generation: u64,
     next_scan: Instant,
     next_topology: Instant,
@@ -65,8 +79,9 @@ impl Manager {
         Some(Self {
             owner,
             scanner: Scanner::start()?,
-            _hooks: Hook::install(),
+            hooks: Hook::install(),
             pending: false,
+            undisturbed: false,
             generation: 0,
             next_scan: now,
             next_topology: now,
@@ -78,6 +93,7 @@ impl Manager {
     }
 
     pub fn invalidate(&mut self) {
+        self.undisturbed = false;
         self.generation = self.generation.wrapping_add(1);
         self.next_scan = Instant::now() + DEBOUNCE;
         self.next_topology = self.next_scan;
@@ -105,6 +121,7 @@ impl Manager {
                 overlay.taskbar_changed(reordered);
             }
         }
+        self.undisturbed = false;
         if !reordered {
             self.generation = self.generation.wrapping_add(1);
         }
@@ -113,6 +130,7 @@ impl Manager {
     }
 
     pub fn foreground_changed(&mut self) {
+        self.undisturbed = false;
         let now = Instant::now();
         for overlay in self.overlays.values_mut() {
             overlay.foreground_changed();
@@ -123,6 +141,7 @@ impl Manager {
     }
 
     pub fn configure(&mut self, ui: &UiConfig) {
+        self.undisturbed = false;
         self.overlays.retain(|source, _| {
             ui.mode == Mode::Auto
                 && self.displays.iter().any(|item| {
@@ -175,6 +194,19 @@ impl Manager {
                                         .any(|previous| previous.display == item.display)
                             })
                     });
+                    if ui.mode == Mode::Auto
+                        && allow_backoff(
+                            self.hooks.is_some(),
+                            self.undisturbed && self.recover_until.is_none(),
+                            self.settled_layout(ui, &scan.displays),
+                            now.saturating_duration_since(scan.started),
+                        )
+                    {
+                        // Only two matching complete snapshots qualify. When hooks are absent,
+                        // results are slow, or an event arrived in flight, leave the original
+                        // 600 ms fallback (or the earlier event/recovery deadline) intact.
+                        self.next_scan = scan.started + STABLE_INTERVAL;
+                    }
                     let lost_layout = scan.displays.iter().any(|item| {
                         item.geometry.is_none() && self.overlays.contains_key(&item.display.source)
                     });
@@ -223,6 +255,7 @@ impl Manager {
         }
         if !self.pending && now >= self.next_scan {
             let discover = now >= self.next_topology;
+            self.undisturbed = true;
             self.pending = self.scanner.request(ScanRequest {
                 generation: self.generation,
                 discover,
@@ -239,6 +272,21 @@ impl Manager {
                 };
         }
         changed
+    }
+
+    fn settled_layout(&self, ui: &UiConfig, next: &[MonitorScan]) -> bool {
+        if self.overlays.is_empty() || next != self.displays {
+            return false;
+        }
+        next.iter().all(|item| {
+            ui.monitors
+                .widget_for(item.display.id.as_deref(), item.display.primary, ui)
+                .is_none()
+                || (self.overlays.contains_key(&item.display.source)
+                    && item.geometry.as_ref().is_some_and(|geometry| {
+                        geometry.gate == crate::taskbar_visibility::Gate::Normal
+                    }))
+        })
     }
 
     pub fn draw(&mut self, tokens: &Tokens, ui: &UiConfig, frame: &WidgetFrame) {
@@ -322,6 +370,24 @@ fn info(item: &MonitorScan) -> MonitorInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backoff_requires_an_unchanged_observed_fast_layout() {
+        assert!(allow_backoff(true, true, true, FAST_SCAN));
+        for (observed, quiet, same, latency) in [
+            (false, true, true, FAST_SCAN),
+            (true, false, true, FAST_SCAN),
+            (true, true, false, FAST_SCAN),
+            (true, true, true, FAST_SCAN + Duration::from_millis(1)),
+        ] {
+            assert!(!allow_backoff(observed, quiet, same, latency));
+        }
+        // Leave headroom for scheduling, receiving a result and input updates.
+        assert!(
+            STABLE_INTERVAL + FAST_SCAN + Duration::from_millis(120)
+                < super::super::widget::MAX_AGE
+        );
+    }
 
     #[test]
     fn recovery_retries_after_the_observed_shell_delay_and_expires() {

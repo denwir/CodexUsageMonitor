@@ -6,7 +6,7 @@ use std::{
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
-    UI::WindowsAndMessaging::*,
+    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
 
 use crate::ui::Rect;
@@ -19,6 +19,7 @@ pub(super) struct Target {
     pub window: HWND,
     pub area: Rect,
     pub bar: Rect,
+    pub dpi: u32,
     pub taskbar: Taskbar,
 }
 
@@ -34,6 +35,7 @@ impl Target {
             let mut bounds = RECT::default();
             if !IsWindowVisible(self.window).as_bool()
                 || !self.taskbar.current(self.bar)
+                || GetDpiForWindow(taskbar) != self.dpi
                 || GetWindowRect(self.window, &mut bounds).is_err()
                 || as_rect(bounds) != self.area
             {

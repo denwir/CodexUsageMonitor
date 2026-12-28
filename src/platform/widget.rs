@@ -41,7 +41,7 @@ use super::{
 
 const LAYOUT_GRACE: Duration = Duration::from_millis(250);
 const PRIMARY_FOCUS_GRACE: Duration = Duration::from_millis(500);
-const MAX_AGE: Duration = Duration::from_millis(1200);
+pub(super) const MAX_AGE: Duration = Duration::from_millis(1200);
 const SAMPLES: i32 = 2;
 
 fn layout_grace_active(deadline: &mut Option<Instant>, now: Instant) -> bool {
@@ -162,6 +162,37 @@ fn pointer(region: Rect, taskbar: HWND, widget: HWND) -> Interaction {
     }
 }
 
+type Slot = (Variant, Rect);
+
+// Cache only the pure placement calculation, never its eligibility for painting or
+// input. A negative result is also valid for exactly the same geometry and options.
+#[derive(Default)]
+struct Placement {
+    value: Option<(WidgetConfig, Option<WidgetPosition>, Option<Slot>)>,
+}
+
+impl Placement {
+    fn resolve(
+        &mut self,
+        config: WidgetConfig,
+        position: Option<WidgetPosition>,
+        compute: impl FnOnce() -> Option<Slot>,
+    ) -> Option<Slot> {
+        if let Some((old_config, old_position, slot)) = self.value
+            && (old_config, old_position) == (config, position)
+        {
+            return slot;
+        }
+        let slot = compute();
+        self.value = Some((config, position, slot));
+        slot
+    }
+
+    fn clear(&mut self) {
+        self.value = None;
+    }
+}
+
 pub(super) struct Overlay {
     pub position: Option<WidgetPosition>,
     window: Window,
@@ -170,6 +201,7 @@ pub(super) struct Overlay {
     layout_dirty: bool,
     input_paused: bool,
     geometry: Option<(Instant, Geometry)>,
+    placement: Placement,
     gate: Gate,
     background: Option<[Rgb; 5]>,
     drawing: Option<Drawing>,
@@ -214,6 +246,7 @@ impl Overlay {
             layout_dirty: false,
             input_paused: false,
             geometry: None,
+            placement: Placement::default(),
             gate: Gate::Blocked,
             background: None,
             drawing: None,
@@ -228,6 +261,17 @@ impl Overlay {
             IsWindow(Some(self.window.0)).as_bool()
                 && (GetWindowLongW(self.window.0, GWL_STYLE) as u32 & WS_CHILD.0 == 0
                     || GetParent(self.window.0).ok() == Some(bar))
+        }
+    }
+
+    fn unchanged_visible_child(&self, geometry: &Geometry) -> bool {
+        // SAFETY: Read our HWND only. An absent, reparented or hidden child cannot
+        // take this shortcut. Existing visible children are already clipped by Explorer.
+        unsafe {
+            IsWindowVisible(self.window.0).as_bool()
+                && GetWindowLongW(self.window.0, GWL_STYLE) as u32 & WS_CHILD.0 != 0
+                && GetParent(self.window.0).ok() == Some(geometry.taskbar.hwnd())
+                && geometry.current()
         }
     }
 
@@ -251,6 +295,7 @@ impl Overlay {
         self.layout_deadline = None;
         self.layout_dirty = false;
         self.geometry = None;
+        self.placement.clear();
         self.set_gate(Gate::Blocked);
         self.hide_for("hide-invalidate");
     }
@@ -301,6 +346,13 @@ impl Overlay {
         if let Some(geometry) = geometry {
             self.input_paused = false;
             self.set_gate(geometry.gate);
+            if self
+                .geometry
+                .as_ref()
+                .is_none_or(|(_, old)| *old != geometry)
+            {
+                self.placement.clear();
+            }
             self.geometry = Some((started, geometry));
             self.layout_deadline = None;
             self.layout_dirty = false;
@@ -606,6 +658,7 @@ impl Overlay {
                             window: self.window.0,
                             area: drawing.region,
                             bar: geometry.bar,
+                            dpi: geometry.dpi,
                             taskbar: geometry.taskbar,
                         },
                         deadline,
@@ -676,17 +729,21 @@ impl Overlay {
             return;
         }
         let candidate = self.geometry.as_ref().and_then(|(_, g)| {
-            let (variant, region) = tokens.widget.variants(config).find_map(|variant| {
-                let region = place_widget(
-                    variant.dimensions,
-                    g.dpi,
-                    g.bar,
-                    g.group,
-                    g.tray,
-                    &g.occupied,
-                    self.position,
-                )?;
-                Some((variant, region))
+            let position = self.position;
+            let (variant, region) = self.placement.resolve(config, position, || {
+                trace("slot-solve");
+                tokens.widget.variants(config).find_map(|variant| {
+                    let region = place_widget(
+                        variant.dimensions,
+                        g.dpi,
+                        g.bar,
+                        g.group,
+                        g.tray,
+                        &g.occupied,
+                        position,
+                    )?;
+                    Some((variant, region))
+                })
             })?;
             Some(Drawing {
                 region,
@@ -711,7 +768,17 @@ impl Overlay {
         if self.appearance == Some(appearance)
             && self.drawing.map(|old| Drawing { palette, ..old }) == candidate
         {
-            self.restore_or_hide(false);
+            // The primary widget is a child: its parent supplies its Z-order band.
+            // Geometry/DPI/age were just validated above. Avoid the full restore path
+            // unless the observed parent/visibility changed. Secondary windows still
+            // require the real Z-order check on every tick.
+            if !self
+                .geometry
+                .as_ref()
+                .is_some_and(|(_, g)| g.primary && self.unchanged_visible_child(g))
+            {
+                self.restore_or_hide(false);
+            }
             self.update_menu_target();
             return;
         }
@@ -734,6 +801,7 @@ impl Overlay {
             return;
         };
         candidate.palette = palette;
+        trace("widget-paint");
         if paint(self.window.0, &tokens.widget, &tokens.font, candidate).is_none() {
             self.hide_for("hide-paint-failed");
             return;
@@ -1548,6 +1616,45 @@ fn widget_font(dc: &Memory, font: &Font, (size, weight): (f32, u16), dpi: u32) -
 mod tests {
     use super::*;
     use crate::config::WidgetSize;
+
+    #[test]
+    fn placement_caches_positive_and_negative_results_only_for_the_same_inputs() {
+        let config = WidgetConfig::default();
+        let tokens = Tokens::load().unwrap();
+        let variant = tokens.widget.variants(config).next().unwrap();
+        let rect = Rect {
+            left: 1,
+            top: 2,
+            right: 3,
+            bottom: 4,
+        };
+        let mut placement = Placement::default();
+        assert_eq!(
+            placement.resolve(config, None, || Some((variant, rect))),
+            Some((variant, rect))
+        );
+        assert_eq!(
+            placement.resolve(config, None, || panic!("duplicate slot search")),
+            Some((variant, rect))
+        );
+        let position = Some(WidgetPosition::Right);
+        assert!(placement.resolve(config, position, || None).is_none());
+        assert!(
+            placement
+                .resolve(config, position, || panic!("duplicate failed search"))
+                .is_none()
+        );
+        let next = WidgetConfig {
+            adaptive_size: !config.adaptive_size,
+            ..config
+        };
+        assert_eq!(
+            placement.resolve(next, position, || Some((variant, rect))),
+            Some((variant, rect))
+        );
+        placement.clear(); // geometry or DPI changed
+        assert!(placement.resolve(next, position, || None).is_none());
+    }
 
     #[test]
     fn ring_endpoints_and_clockwise_direction_are_distinct() {
