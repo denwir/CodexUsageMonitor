@@ -4,7 +4,7 @@
 
 Проект нативного монитора лимитов Codex для Windows 11 x64. Rust 2024, MSVC.
 
-[Заметки к версии 0.4.3](docs/RELEASE_NOTES.md)
+[Заметки к версии 0.4.4](docs/RELEASE_NOTES.md)
 
 ## Скриншоты
 
