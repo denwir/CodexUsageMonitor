@@ -5,6 +5,7 @@ use std::{
 };
 
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
 
 use super::{
     monitors::Display,
@@ -72,6 +73,7 @@ pub(super) struct Manager {
     has_scan: bool,
     displays: Vec<MonitorScan>,
     overlays: BTreeMap<String, Overlay>,
+    last_motion: Option<(usize, usize, Rect)>,
 }
 
 impl Manager {
@@ -90,10 +92,12 @@ impl Manager {
             has_scan: false,
             displays: Vec::new(),
             overlays: BTreeMap::new(),
+            last_motion: None,
         })
     }
 
     pub fn invalidate(&mut self) {
+        self.last_motion = None;
         self.undisturbed = false;
         self.generation = self.generation.wrapping_add(1);
         self.next_scan = Instant::now() + DEBOUNCE;
@@ -107,6 +111,20 @@ impl Manager {
     }
 
     pub fn taskbar_changed(&mut self, handle: usize, moved_child: HWND, reordered: bool) {
+        // SetWindowPos may emit LOCATIONCHANGE without moving. Repeated notifications
+        // must not starve the first scan, before an overlay footprint exists.
+        let motion = (!reordered && !moved_child.is_invalid())
+            .then(|| {
+                // SAFETY: Read only a live child's root and bounds; no HWND is retained.
+                (unsafe { GetAncestor(moved_child, GA_ROOT) }.0 as usize == handle)
+                    .then(|| super::taskbar::window_rect(moved_child))
+                    .flatten()
+                    .map(|bounds| (handle, moved_child.0 as usize, bounds))
+            })
+            .flatten();
+        if repeated_motion(&mut self.last_motion, motion) {
+            return;
+        }
         for item in &self.displays {
             if item
                 .geometry
@@ -366,6 +384,15 @@ impl Manager {
     }
 }
 
+fn repeated_motion(
+    last: &mut Option<(usize, usize, Rect)>,
+    current: Option<(usize, usize, Rect)>,
+) -> bool {
+    let repeated = current.is_some() && *last == current;
+    *last = current;
+    repeated
+}
+
 fn info(item: &MonitorScan) -> MonitorInfo {
     MonitorInfo {
         display: item.display.clone(),
@@ -376,6 +403,39 @@ fn info(item: &MonitorScan) -> MonitorInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_native_motion_cannot_starve_startup_scans() {
+        let mut last = None;
+        let bounds = Rect {
+            left: 0,
+            top: 10,
+            right: 20,
+            bottom: 30,
+        };
+        let motion = Some((1, 2, bounds));
+        assert!(!repeated_motion(&mut last, motion));
+        for _ in 0..100 {
+            assert!(repeated_motion(&mut last, motion));
+        }
+        assert!(!repeated_motion(
+            &mut last,
+            Some((
+                1,
+                2,
+                Rect {
+                    right: 21,
+                    ..bounds
+                }
+            ))
+        ));
+        assert!(!repeated_motion(&mut last, motion));
+        assert!(!repeated_motion(&mut last, Some((1, 3, bounds))));
+        assert!(!repeated_motion(&mut last, Some((4, 3, bounds))));
+        assert!(!repeated_motion(&mut last, None));
+        assert!(!repeated_motion(&mut last, None));
+        assert!(!repeated_motion(&mut last, motion));
+    }
 
     #[test]
     fn backoff_requires_an_unchanged_observed_fast_layout() {

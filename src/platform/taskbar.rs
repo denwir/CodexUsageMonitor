@@ -264,7 +264,7 @@ fn primary_taskbar() -> Option<(HWND, u32)> {
     }
 }
 
-fn window_rect(hwnd: HWND) -> Option<Rect> {
+pub(super) fn window_rect(hwnd: HWND) -> Option<Rect> {
     let mut bounds = RECT::default();
     // SAFETY: USER32 writes only to the initialized bounds.
     unsafe { GetWindowRect(hwnd, &mut bounds).ok()? };
@@ -838,13 +838,7 @@ unsafe extern "system" fn event(
         let moved_child = if message == WIDGET_DIRTY && event_type == EVENT_OBJECT_REORDER {
             LPARAM(-1)
         } else if message == WIDGET_DIRTY
-            && matches!(
-                event_type,
-                EVENT_OBJECT_CREATE
-                    | EVENT_OBJECT_SHOW
-                    | EVENT_OBJECT_HIDE
-                    | EVENT_OBJECT_LOCATIONCHANGE
-            )
+            && event_type == EVENT_OBJECT_LOCATIONCHANGE
             && object == OBJID_WINDOW.0
             && hwnd != root
         {

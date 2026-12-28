@@ -116,16 +116,9 @@ impl Dashboard {
     }
 
     pub fn buttons(&self, mode: DashboardMode) -> [Rect; 2] {
-        let (width, height) = self.size(mode);
-        if mode == DashboardMode::Compact {
-            [
-                button(width - 48, 20, 32),
-                button(width - 44, height - 44, 28),
-            ]
-        } else {
-            let last = width - self.padding - 32;
-            [button(last - 40, 16, 32), button(last, 16, 32)]
-        }
+        let (width, _) = self.size(mode);
+        let last = width - self.padding - 32;
+        [button(last - 40, 16, 32), button(last, 16, 32)]
     }
 }
 
@@ -244,6 +237,25 @@ mod tests {
 
     use super::*;
     use crate::domain::usage::{LimitWindow, UsageSnapshot};
+
+    #[test]
+    fn compact_actions_match_standard_header_offsets() {
+        let tokens = crate::ui::Tokens::load().unwrap();
+        let dashboard = &tokens.dashboard;
+        let compact = dashboard.buttons(DashboardMode::Compact);
+        let standard = dashboard.buttons(DashboardMode::Standard);
+        let delta =
+            dashboard.size(DashboardMode::Standard).0 - dashboard.size(DashboardMode::Compact).0;
+        for (small, large) in compact.into_iter().zip(standard) {
+            assert_eq!(small.top, 16);
+            assert_eq!(small.height(), 32);
+            assert_eq!(small.width(), 32);
+            assert_eq!(small.left + delta, large.left);
+            assert_eq!(small.right + delta, large.right);
+            assert_eq!(small.bottom, large.bottom);
+        }
+        assert_eq!(compact[1].left - compact[0].right, 8);
+    }
 
     fn snapshot(short: f64, long: f64) -> UsageSnapshot {
         let window = |remaining| LimitWindow {
