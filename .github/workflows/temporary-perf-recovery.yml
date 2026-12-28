@@ -1,0 +1,227 @@
+name: Disposable native recovery acceptance and paired performance
+on:
+  push:
+    branches: ['bench/perf-recovery-20261228']
+    paths: ['bench/recovery/pinned.json']
+permissions:
+  contents: read
+concurrency:
+  group: isolated-perf-recovery-20261228
+  cancel-in-progress: false
+jobs:
+  quality-and-package:
+    if: github.repository == 'denwir/CodexUsageMonitor'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Fetch exact public source refs without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          public_checkout() {
+            local dir="$1" sha="$2"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            git init -q "$dir"
+            git -C "$dir" -c credential.helper= -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/denwir/CodexUsageMonitor.git "$sha"
+            git -C "$dir" -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+          }
+          public_checkout harness "$GITHUB_SHA"
+          public_checkout before a4230e232ddb16e31d2ca5f410bc540590dfd5ef
+          public_checkout after 04f2d869613e984bf951f5a90358821f2972c889
+      - name: Setup pinned MSVC toolchain
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default 1.100.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc -vV
+          cargo -V
+      - name: Verify identical locked build inputs and exact refs
+        run: python harness/bench/recovery/verify.py
+      - name: Formatting
+        working-directory: after
+        run: cargo fmt --all -- --check
+      - name: Strict Clippy
+        working-directory: after
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Full tests
+        working-directory: after
+        run: cargo test --locked --all-features
+      - name: Baseline release build
+        working-directory: before
+        run: cargo build --locked --release
+      - name: Exact candidate MSVC release build
+        working-directory: after
+        run: cargo build --locked --release
+      - name: Verify source hashes, release PE x64 and SHA256
+        run: python harness/bench/recovery/verify.py --built
+      - name: Mock smoke
+        working-directory: after
+        run: .\target\release\codex-usage-monitor.exe config.example.toml
+      - name: Validate release metadata
+        working-directory: after
+        run: python -c "import tomllib, subprocess, sys; v=tomllib.load(open('Cargo.toml','rb'))['package']['version']; subprocess.check_call([sys.executable,'scripts/check-release-version.py','v'+v])"
+      - name: Package actual standalone portable distribution (not a release)
+        working-directory: after
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/package-release.ps1 -Tag "v$version" -Executable ./target/release/codex-usage-monitor.exe -OutputDirectory ./dist
+          if (!(Test-Path "dist/CodexUsageMonitor-v$version-windows-x64.zip")) { throw "package missing" }
+      - name: Cold startup, full restart, native resize/Save and offline probe of extracted package
+        working-directory: harness
+        run: python -u bench/recovery/functional.py 1 ../before/target/release/codex-usage-monitor.exe ../after/dist/CodexUsageMonitor-v0.4.2-windows-x64.zip bench/recovery/pinned.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: recovery-functional-rep-1
+          path: harness/bench-output/functional-rep1.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload verified portable QA package and outer checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: CodexUsageMonitor-recovery-04f2d86-portable-QA
+          path: |
+            after/dist/CodexUsageMonitor-v0.4.2-windows-x64.zip
+            after/dist/CodexUsageMonitor-v0.4.2-windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+  functional-repeat:
+    if: github.repository == 'denwir/CodexUsageMonitor'
+    runs-on: windows-2025
+    timeout-minutes: 24
+    steps:
+      - name: Fetch exact public source refs without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          public_checkout() {
+            local dir="$1" sha="$2"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            git init -q "$dir"
+            git -C "$dir" -c credential.helper= -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/denwir/CodexUsageMonitor.git "$sha"
+            git -C "$dir" -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+          }
+          public_checkout harness "$GITHUB_SHA"
+          public_checkout before a4230e232ddb16e31d2ca5f410bc540590dfd5ef
+          public_checkout after 04f2d869613e984bf951f5a90358821f2972c889
+      - name: Setup pinned MSVC toolchain
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default 1.100.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc -vV
+          cargo -V
+      - name: Verify identical locked build inputs and exact refs
+        run: python harness/bench/recovery/verify.py
+      - name: Baseline release build
+        working-directory: before
+        run: cargo build --locked --release
+      - name: Exact candidate MSVC release build
+        working-directory: after
+        run: cargo build --locked --release
+      - name: Verify source hashes, release PE x64 and SHA256
+        run: python harness/bench/recovery/verify.py --built
+      - name: Validate release metadata
+        working-directory: after
+        run: python -c "import tomllib, subprocess, sys; v=tomllib.load(open('Cargo.toml','rb'))['package']['version']; subprocess.check_call([sys.executable,'scripts/check-release-version.py','v'+v])"
+      - name: Package actual standalone portable distribution (not a release)
+        working-directory: after
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/package-release.ps1 -Tag "v$version" -Executable ./target/release/codex-usage-monitor.exe -OutputDirectory ./dist
+          if (!(Test-Path "dist/CodexUsageMonitor-v$version-windows-x64.zip")) { throw "package missing" }
+      - name: Cold startup, full restart, native resize/Save and offline probe of extracted package
+        working-directory: harness
+        run: python -u bench/recovery/functional.py 2 ../before/target/release/codex-usage-monitor.exe ../after/dist/CodexUsageMonitor-v0.4.2-windows-x64.zip bench/recovery/pinned.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: recovery-functional-rep-2
+          path: harness/bench-output/functional-rep2.json
+          if-no-files-found: warn
+          retention-days: 7
+  audit:
+    if: github.repository == 'denwir/CodexUsageMonitor'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch exact public candidate without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          git init -q candidate
+          git -C candidate -c credential.helper= -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/denwir/CodexUsageMonitor.git 04f2d869613e984bf951f5a90358821f2972c889
+          git -C candidate -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+          test "$(git -C candidate rev-parse HEAD)" = "04f2d869613e984bf951f5a90358821f2972c889"
+      - name: Install pinned cargo-audit
+        working-directory: candidate
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 install cargo-audit --version 0.23.0 --locked
+      - name: Security audit
+        working-directory: candidate
+        run: cargo +1.100.1 audit
+  benchmark:
+    if: github.repository == 'denwir/CodexUsageMonitor'
+    runs-on: windows-2025
+    timeout-minutes: 42
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [1, 2, 3]
+    steps:
+      - name: Fetch exact public source refs without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          public_checkout() {
+            local dir="$1" sha="$2"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            git init -q "$dir"
+            git -C "$dir" -c credential.helper= -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/denwir/CodexUsageMonitor.git "$sha"
+            git -C "$dir" -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+          }
+          public_checkout harness "$GITHUB_SHA"
+          public_checkout before a4230e232ddb16e31d2ca5f410bc540590dfd5ef
+          public_checkout after 04f2d869613e984bf951f5a90358821f2972c889
+      - name: Setup pinned MSVC toolchain
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default 1.100.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc -vV
+          cargo -V
+      - name: Verify identical locked build inputs and exact refs
+        run: python harness/bench/recovery/verify.py
+      - name: Baseline release build
+        working-directory: before
+        run: cargo build --locked --release
+      - name: Exact candidate MSVC release build
+        working-directory: after
+        run: cargo build --locked --release
+      - name: Verify source hashes, release PE x64 and SHA256
+        run: python harness/bench/recovery/verify.py --built
+      - name: Paired 60s warmup and 300s idle pre/post Dashboard, same VM
+        working-directory: harness
+        run: python -u bench/recovery/pair.py ${{ matrix.repeat }} ../before/target/release/codex-usage-monitor.exe ../after/target/release/codex-usage-monitor.exe bench/recovery/pinned.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: recovery-perf-rep-${{ matrix.repeat }}
+          path: harness/bench-output/
+          if-no-files-found: warn
+          retention-days: 7
