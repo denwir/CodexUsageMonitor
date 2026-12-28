@@ -81,6 +81,27 @@ pub(crate) fn decide(state: ShellState, foreground: Foreground) -> Gate {
     }
 }
 
+/// A reusable worker resource may fail to initialize during Explorer startup.
+/// None is absence, never a cached permanent failure. The next request tries again.
+pub(crate) struct RetryResource<T>(Option<T>);
+
+impl<T> RetryResource<T> {
+    pub(crate) fn new() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn get_or_try_init(&mut self, init: impl FnOnce() -> Option<T>) -> Option<&T> {
+        if self.0.is_none() {
+            self.0 = init();
+        }
+        self.0.as_ref()
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// QueryFullProcessImageNameW returns a Win32 path. Compare only exact protected
 /// SystemApps package paths rooted in the operating system's Windows directory.
 /// A similarly named EXE in a user directory is not shell evidence.
@@ -115,6 +136,12 @@ pub(crate) fn can_reuse_lease(drawn: bool, live: bool, young: bool, within_grace
     drawn && live && young && within_grace
 }
 
+/// A fresh normal layout may rebuild an old frame that Explorer hid or moved,
+/// without changing configuration. Shell/transition leases cannot repaint it.
+pub(crate) fn recover_hidden_frame(gate: Gate, window_drawn_at: bool) -> bool {
+    gate == Gate::Normal && !window_drawn_at
+}
+
 pub(crate) fn retain_shell_visual(gate: Gate, drawn: bool, layout_dirty: bool) -> bool {
     gate == Gate::Shell && drawn && !layout_dirty
 }
@@ -136,6 +163,40 @@ pub(crate) fn insertion(bar_topmost: bool, preceding_topmost: Option<bool>) -> I
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transient_cache_or_condition_initialization_failure_retries_next_request() {
+        // Model the extra fallible cache/condition constructors. A failed
+        // first call must not poison successful subsequent scans.
+        for fail_stage in [0, 1] {
+            let mut attempts = 0;
+            let mut cache = RetryResource::new();
+            for attempt in 0..3 {
+                let resource = cache.get_or_try_init(|| {
+                    attempts += 1;
+                    let prepare = |stage| (attempt != 0 || stage != fail_stage).then_some(stage);
+                    Some((prepare(0)?, prepare(1)?))
+                });
+                assert_eq!(resource.copied(), (attempt != 0).then_some((0, 1)));
+            }
+            assert_eq!(attempts, 2);
+            // After a later COM read failure, discard the query context. No
+            // stale resource may be published on the following request.
+            cache.invalidate();
+            assert!(cache.get_or_try_init(|| None).is_none());
+            assert_eq!(cache.get_or_try_init(|| Some((2, 3))), Some(&(2, 3)));
+        }
+    }
+
+    #[test]
+    fn hidden_frame_is_recoverable_for_an_identical_fresh_normal_layout_only() {
+        assert!(recover_hidden_frame(Gate::Normal, false));
+        assert!(!recover_hidden_frame(Gate::Normal, true));
+        for gate in [Gate::Shell, Gate::Transition, Gate::Blocked] {
+            assert!(!recover_hidden_frame(gate, false));
+            assert!(!recover_hidden_frame(gate, true));
+        }
+    }
+
     #[test]
     fn task_switcher_keeps_the_visual_without_enabling_input() {
         use ShellState::*;

@@ -1,6 +1,7 @@
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::Instant;
 use std::{
+    cell::Cell,
     mem::size_of,
     panic::{AssertUnwindSafe, catch_unwind},
     thread,
@@ -34,7 +35,7 @@ use super::{
 };
 use crate::{
     taskbar_visibility::{
-        Foreground, Gate, ShellState, accept_snapshot, after_focus_change, decide,
+        Foreground, Gate, RetryResource, ShellState, accept_snapshot, after_focus_change, decide,
         trusted_shell_image, verified_layout,
     },
     ui::Rect,
@@ -157,14 +158,23 @@ impl Scanner {
         thread::Builder::new()
             .name("taskbar-uia".into())
             .spawn(move || {
-                let automation = automation();
+                // Keep the worker's apartment alive while query objects are reused
+                // or rebuilt. Reverse local drop order releases them before RoUninitialize.
+                let mut apartment = RetryResource::new();
+                let mut automation = RetryResource::new();
                 let mut topology = Vec::new();
                 while let Ok(request) = receive.recv() {
                     let started = Instant::now();
                     if request.discover || topology.is_empty() {
                         topology = monitors::discover();
                     }
-                    let displays = scan_displays(&topology, request.secondary, automation.as_ref());
+                    let uia = apartment
+                        .get_or_try_init(apartment_init)
+                        .and_then(|_| automation.get_or_try_init(automation_init));
+                    let displays = scan_displays(&topology, request.secondary, uia);
+                    if uia.is_some_and(|uia| uia.retry.get()) {
+                        automation.invalidate();
+                    }
                     if publish
                         .send(Scan {
                             generation: request.generation,
@@ -196,6 +206,9 @@ fn scan_displays(
     automation: Option<&ScanAutomation>,
 ) -> Vec<MonitorScan> {
     let primary = primary_taskbar();
+    if primary.is_none() {
+        trace("scan-no-taskbar");
+    }
     let candidates = if secondary {
         secondary_taskbars()
     } else {
@@ -299,37 +312,67 @@ struct ScanAutomation {
     automation: IUIAutomation,
     cache: IUIAutomationCacheRequest,
     condition: IUIAutomationCondition,
-    // Struct fields drop in declaration order: release all COM references before uninit.
-    _apartment: Apartment,
+    retry: Cell<bool>,
 }
 
-fn automation() -> Option<ScanAutomation> {
-    // SAFETY: This is a windowless worker and COM objects never leave its apartment.
-    unsafe {
-        RoInitialize(RO_INIT_MULTITHREADED).ok()?;
-        let apartment = Apartment;
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        let cache = automation.CreateCacheRequest().ok()?;
-        cache
-            .SetAutomationElementMode(AutomationElementMode_None)
-            .ok()?;
-        for property in [
-            UIA_ClassNamePropertyId,
-            UIA_ControlTypePropertyId,
-            UIA_BoundingRectanglePropertyId,
-            UIA_IsOffscreenPropertyId,
-            UIA_ProcessIdPropertyId,
-        ] {
-            cache.AddProperty(property).ok()?;
-        }
-        let condition = automation.CreateTrueCondition().ok()?;
-        Some(ScanAutomation {
-            automation,
-            cache,
-            condition,
-            _apartment: apartment,
+fn apartment_init() -> Option<Apartment> {
+    // SAFETY: Initialization and uninitialization belong to this windowless worker.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED).ok() }
+        .map(|()| Apartment)
+        .or_else(|| {
+            trace("scan-apartment-init-failed");
+            None
         })
+}
+
+fn automation_init() -> Option<ScanAutomation> {
+    // SAFETY: The caller owns a live MTA on this thread. None is retried
+    // on the next bounded scan request, not stored as permanent failure.
+    let initialized = unsafe {
+        (|| {
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let cache = automation.CreateCacheRequest().ok()?;
+            cache
+                .SetAutomationElementMode(AutomationElementMode_None)
+                .ok()?;
+            for property in [
+                UIA_ClassNamePropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_IsOffscreenPropertyId,
+                UIA_ProcessIdPropertyId,
+            ] {
+                cache.AddProperty(property).ok()?;
+            }
+            let condition = automation.CreateTrueCondition().ok()?;
+            Some(ScanAutomation {
+                automation,
+                cache,
+                condition,
+                retry: Cell::new(false),
+            })
+        })()
+    };
+    if initialized.is_none() {
+        trace("scan-uia-init-failed");
+    }
+    initialized
+}
+
+impl ScanAutomation {
+    fn read<T>(&self, result: windows::core::Result<T>) -> Option<T> {
+        result.ok().or_else(|| {
+            self.retry.set(true);
+            trace("scan-uia-read-failed");
+            None
+        })
+    }
+
+    fn missing<T>(&self, code: &'static str) -> Option<T> {
+        self.retry.set(true);
+        trace(code);
+        None
     }
 }
 
@@ -337,39 +380,44 @@ fn scan(automation: &ScanAutomation, display: &Display, taskbar: Taskbar) -> Opt
     // SAFETY: No pointers cross threads. Native geometry is copied before sending a snapshot.
     unsafe {
         let hwnd = taskbar.hwnd();
-        let bar = window_rect(hwnd)?;
+        let bar = window_rect(hwnd).or_else(|| {
+            trace("scan-no-taskbar-bounds");
+            None
+        })?;
         let dpi = GetDpiForWindow(hwnd);
         if dpi == 0 {
+            trace("scan-no-dpi");
             return None;
         }
-        let initial_gate = eligible(display, taskbar, bar)?;
-        let root = automation.automation.ElementFromHandle(hwnd).ok()?;
+        let initial_gate = eligible(display, taskbar, bar).or_else(|| {
+            trace("scan-ineligible");
+            None
+        })?;
+        let root = automation.read(automation.automation.ElementFromHandle(hwnd))?;
         trace("scan-uia-tree");
-        let nodes = root
-            .FindAllBuildCache(
-                TreeScope_Descendants,
-                &automation.condition,
-                &automation.cache,
-            )
-            .ok()?;
-        let count = nodes.Length().ok()?;
+        let nodes = automation.read(root.FindAllBuildCache(
+            TreeScope_Descendants,
+            &automation.condition,
+            &automation.cache,
+        ))?;
+        let count = automation.read(nodes.Length())?;
         if !(1..=256).contains(&count) {
-            return None;
+            return automation.missing("scan-node-count-invalid");
         }
         let mut group: Option<Rect> = None;
         let mut tray: Option<Rect> = None;
         let mut occupied = Vec::with_capacity(count as usize);
         for index in 0..count {
-            let node = nodes.GetElement(index).ok()?;
-            if node.CachedIsOffscreen().ok()?.as_bool() {
+            let node = automation.read(nodes.GetElement(index))?;
+            if automation.read(node.CachedIsOffscreen())?.as_bool() {
                 continue;
             }
             // The shell's UIA subtree may include our own widget.
-            if node.CachedProcessId().ok()? as u32 == std::process::id() {
+            if automation.read(node.CachedProcessId())? as u32 == std::process::id() {
                 continue;
             }
-            let bounds = as_rect(node.CachedBoundingRectangle().ok()?);
-            let role = node.CachedControlType().ok()?;
+            let bounds = as_rect(automation.read(node.CachedBoundingRectangle())?);
+            let role = automation.read(node.CachedControlType())?;
             if bounds.width() <= 0 || bounds.height() <= 0 || !bar.intersects(bounds) {
                 if !display.primary
                     && [
@@ -384,7 +432,7 @@ fn scan(automation: &ScanAutomation, display: &Display, taskbar: Taskbar) -> Opt
                 continue;
             }
             let class = if role == UIA_PaneControlTypeId || role == UIA_ButtonControlTypeId {
-                let class = node.CachedClassName().ok()?;
+                let class = automation.read(node.CachedClassName())?;
                 if is_taskbar_container(bar, bounds, &class, role) {
                     continue;
                 }
@@ -417,21 +465,23 @@ fn scan(automation: &ScanAutomation, display: &Display, taskbar: Taskbar) -> Opt
             }
             occupied.push(bounds);
         }
-        let group = group?;
-        let tray = tray.or_else(|| {
-            if display.primary {
-                return None;
-            }
-            // SAFETY: Read a visible shell child on this verified candidate taskbar.
-            let clock = FindWindowExW(Some(hwnd), None, w!("ClockButton"), None).ok()?;
-            if !IsWindowVisible(clock).as_bool()
-                || FindWindowExW(Some(hwnd), Some(clock), w!("ClockButton"), None).is_ok()
-            {
-                return None;
-            }
-            let clock = window_rect(clock)?;
-            (bar.contains(clock) && clock.left >= group.right).then_some(clock)
-        })?;
+        let group = group.or_else(|| automation.missing("scan-group-missing"))?;
+        let tray = tray
+            .or_else(|| {
+                if display.primary {
+                    return None;
+                }
+                // SAFETY: Read a visible shell child on this verified candidate taskbar.
+                let clock = FindWindowExW(Some(hwnd), None, w!("ClockButton"), None).ok()?;
+                if !IsWindowVisible(clock).as_bool()
+                    || FindWindowExW(Some(hwnd), Some(clock), w!("ClockButton"), None).is_ok()
+                {
+                    return None;
+                }
+                let clock = window_rect(clock)?;
+                (bar.contains(clock) && clock.left >= group.right).then_some(clock)
+            })
+            .or_else(|| automation.missing("scan-tray-missing"))?;
         if GetDpiForWindow(hwnd) != dpi || (!display.primary && group.right > tray.left) {
             return None;
         }
@@ -944,7 +994,8 @@ mod tests {
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap();
         }
-        let automation = automation().expect("UIA apartment");
+        let _apartment = apartment_init().expect("UIA apartment");
+        let automation = automation_init().expect("UIA query context");
         let geometry = scan_displays(&monitors::discover(), false, Some(&automation))
             .into_iter()
             .find(|monitor| monitor.display.primary)

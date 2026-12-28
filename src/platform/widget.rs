@@ -7,7 +7,7 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, POINT, RECT, SIZE},
+        Foundation::{COLORREF, E_ACCESSDENIED, HWND, POINT, RECT, SIZE},
         Graphics::Gdi::*,
         UI::{
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
@@ -24,7 +24,9 @@ use crate::{
         state::Connection,
         usage::{LimitBand, RemainingPercent},
     },
-    taskbar_visibility::{Gate, Insertion, can_reuse_lease, insertion, retain_shell_visual},
+    taskbar_visibility::{
+        Gate, Insertion, can_reuse_lease, insertion, recover_hidden_frame, retain_shell_visual,
+    },
     ui::{
         Font, Palette, Rect, ResolvedTheme, Rgb, Tokens, Widget, contrast, fill_length,
         place_widget, px,
@@ -162,37 +164,6 @@ fn pointer(region: Rect, taskbar: HWND, widget: HWND) -> Interaction {
     }
 }
 
-type Slot = (Variant, Rect);
-
-// Cache only the pure placement calculation, never its eligibility for painting or
-// input. A negative result is also valid for exactly the same geometry and options.
-#[derive(Default)]
-struct Placement {
-    value: Option<(WidgetConfig, Option<WidgetPosition>, Option<Slot>)>,
-}
-
-impl Placement {
-    fn resolve(
-        &mut self,
-        config: WidgetConfig,
-        position: Option<WidgetPosition>,
-        compute: impl FnOnce() -> Option<Slot>,
-    ) -> Option<Slot> {
-        if let Some((old_config, old_position, slot)) = self.value
-            && (old_config, old_position) == (config, position)
-        {
-            return slot;
-        }
-        let slot = compute();
-        self.value = Some((config, position, slot));
-        slot
-    }
-
-    fn clear(&mut self) {
-        self.value = None;
-    }
-}
-
 pub(super) struct Overlay {
     pub position: Option<WidgetPosition>,
     window: Window,
@@ -201,11 +172,11 @@ pub(super) struct Overlay {
     layout_dirty: bool,
     input_paused: bool,
     geometry: Option<(Instant, Geometry)>,
-    placement: Placement,
     gate: Gate,
     background: Option<[Rgb; 5]>,
     drawing: Option<Drawing>,
     appearance: Option<ResolvedTheme>,
+    last_hide_reason: Option<&'static str>,
 }
 
 impl Overlay {
@@ -236,6 +207,13 @@ impl Overlay {
                 None,
                 None,
             )
+            .inspect_err(|error| {
+                trace(if error.code() == E_ACCESSDENIED {
+                    "widget-create-access-denied"
+                } else {
+                    "widget-create-failed"
+                });
+            })
             .ok()?
         });
         let overlay = Self {
@@ -246,13 +224,18 @@ impl Overlay {
             layout_dirty: false,
             input_paused: false,
             geometry: None,
-            placement: Placement::default(),
             gate: Gate::Blocked,
             background: None,
             drawing: None,
             appearance: None,
+            last_hide_reason: None,
         };
-        overlay.belongs_to(bar).then_some(overlay)
+        if !overlay.belongs_to(bar) {
+            trace("widget-parent-rejected");
+            return None;
+        }
+        trace("widget-created");
+        Some(overlay)
     }
 
     pub fn belongs_to(&self, bar: HWND) -> bool {
@@ -261,17 +244,6 @@ impl Overlay {
             IsWindow(Some(self.window.0)).as_bool()
                 && (GetWindowLongW(self.window.0, GWL_STYLE) as u32 & WS_CHILD.0 == 0
                     || GetParent(self.window.0).ok() == Some(bar))
-        }
-    }
-
-    fn unchanged_visible_child(&self, geometry: &Geometry) -> bool {
-        // SAFETY: Read our HWND only. An absent, reparented or hidden child cannot
-        // take this shortcut. Existing visible children are already clipped by Explorer.
-        unsafe {
-            IsWindowVisible(self.window.0).as_bool()
-                && GetWindowLongW(self.window.0, GWL_STYLE) as u32 & WS_CHILD.0 != 0
-                && GetParent(self.window.0).ok() == Some(geometry.taskbar.hwnd())
-                && geometry.current()
         }
     }
 
@@ -295,7 +267,6 @@ impl Overlay {
         self.layout_deadline = None;
         self.layout_dirty = false;
         self.geometry = None;
-        self.placement.clear();
         self.set_gate(Gate::Blocked);
         self.hide_for("hide-invalidate");
     }
@@ -346,12 +317,14 @@ impl Overlay {
         if let Some(geometry) = geometry {
             self.input_paused = false;
             self.set_gate(geometry.gate);
-            if self
-                .geometry
-                .as_ref()
-                .is_none_or(|(_, old)| *old != geometry)
+            // A successful fresh normal snapshot can recover an HWND hidden
+            // independently by Explorer. Force the next tick to paint again
+            // even when style, size and slot are unchanged. Don't rebuild a
+            // retained shell/transition frame on unconfirmed geometry.
+            if let Some(drawing) = self.drawing
+                && recover_hidden_frame(geometry.gate, self.window_drawn_at(drawing.region))
             {
-                self.placement.clear();
+                self.hide_for("recover-hidden-frame");
             }
             self.geometry = Some((started, geometry));
             self.layout_deadline = None;
@@ -600,8 +573,11 @@ impl Overlay {
         MouseMenu::set_target(self.window.0, None);
         self.background = None;
         self.appearance = None;
-        if self.drawing.take().is_some() {
+        if self.last_hide_reason != Some(reason) {
             trace(reason);
+            self.last_hide_reason = Some(reason);
+        }
+        if self.drawing.take().is_some() {
             // SAFETY: The widget window is still live and belongs to this UI thread.
             unsafe {
                 let _ = ShowWindow(self.window.0, SW_HIDE);
@@ -628,6 +604,30 @@ impl Overlay {
             .as_ref()
             .filter(|(started, _)| started.elapsed() < MAX_AGE)?;
         self.drawing.map(|drawing| drawing.region)
+    }
+
+    pub fn rendered_current(&self) -> bool {
+        let Some(region) = self.anchor() else {
+            return false;
+        };
+        let Some((_, geometry)) = &self.geometry else {
+            return false;
+        };
+        if !geometry.current() || !self.belongs_to(geometry.taskbar.hwnd()) {
+            return false;
+        }
+        self.window_drawn_at(region)
+    }
+
+    fn window_drawn_at(&self, region: Rect) -> bool {
+        // SAFETY: Check the widget's real HWND visibility and physical bounds,
+        // not merely the presence of a manager entry or a previous drawing.
+        unsafe {
+            let mut bounds = RECT::default();
+            IsWindowVisible(self.window.0).as_bool()
+                && GetWindowRect(self.window.0, &mut bounds).is_ok()
+                && super::as_rect(bounds) == region
+        }
     }
 
     pub fn hover_anchor(&self, popup_open: bool) -> Option<Rect> {
@@ -729,21 +729,17 @@ impl Overlay {
             return;
         }
         let candidate = self.geometry.as_ref().and_then(|(_, g)| {
-            let position = self.position;
-            let (variant, region) = self.placement.resolve(config, position, || {
-                trace("slot-solve");
-                tokens.widget.variants(config).find_map(|variant| {
-                    let region = place_widget(
-                        variant.dimensions,
-                        g.dpi,
-                        g.bar,
-                        g.group,
-                        g.tray,
-                        &g.occupied,
-                        position,
-                    )?;
-                    Some((variant, region))
-                })
+            let (variant, region) = tokens.widget.variants(config).find_map(|variant| {
+                let region = place_widget(
+                    variant.dimensions,
+                    g.dpi,
+                    g.bar,
+                    g.group,
+                    g.tray,
+                    &g.occupied,
+                    self.position,
+                )?;
+                Some((variant, region))
             })?;
             Some(Drawing {
                 region,
@@ -768,17 +764,7 @@ impl Overlay {
         if self.appearance == Some(appearance)
             && self.drawing.map(|old| Drawing { palette, ..old }) == candidate
         {
-            // The primary widget is a child: its parent supplies its Z-order band.
-            // Geometry/DPI/age were just validated above. Avoid the full restore path
-            // unless the observed parent/visibility changed. Secondary windows still
-            // require the real Z-order check on every tick.
-            if !self
-                .geometry
-                .as_ref()
-                .is_some_and(|(_, g)| g.primary && self.unchanged_visible_child(g))
-            {
-                self.restore_or_hide(false);
-            }
+            self.restore_or_hide(false);
             self.update_menu_target();
             return;
         }
@@ -809,6 +795,12 @@ impl Overlay {
         self.drawing = Some(candidate);
         self.appearance = Some(appearance);
         self.restore_or_hide(!same_surface);
+        if self.drawing.is_some() {
+            self.last_hide_reason = None;
+            if !same_surface {
+                trace("widget-shown");
+            }
+        }
         self.update_menu_target();
     }
 
@@ -1618,45 +1610,6 @@ mod tests {
     use crate::config::WidgetSize;
 
     #[test]
-    fn placement_caches_positive_and_negative_results_only_for_the_same_inputs() {
-        let config = WidgetConfig::default();
-        let tokens = Tokens::load().unwrap();
-        let variant = tokens.widget.variants(config).next().unwrap();
-        let rect = Rect {
-            left: 1,
-            top: 2,
-            right: 3,
-            bottom: 4,
-        };
-        let mut placement = Placement::default();
-        assert_eq!(
-            placement.resolve(config, None, || Some((variant, rect))),
-            Some((variant, rect))
-        );
-        assert_eq!(
-            placement.resolve(config, None, || panic!("duplicate slot search")),
-            Some((variant, rect))
-        );
-        let position = Some(WidgetPosition::Right);
-        assert!(placement.resolve(config, position, || None).is_none());
-        assert!(
-            placement
-                .resolve(config, position, || panic!("duplicate failed search"))
-                .is_none()
-        );
-        let next = WidgetConfig {
-            adaptive_size: !config.adaptive_size,
-            ..config
-        };
-        assert_eq!(
-            placement.resolve(next, position, || Some((variant, rect))),
-            Some((variant, rect))
-        );
-        placement.clear(); // geometry or DPI changed
-        assert!(placement.resolve(next, position, || None).is_none());
-    }
-
-    #[test]
     fn ring_endpoints_and_clockwise_direction_are_distinct() {
         let track = Rgb(68, 68, 68);
         let fill = Rgb(255, 255, 255);
@@ -2298,6 +2251,26 @@ mod tests {
 
         overlay.geometry.as_mut().unwrap().0 = Instant::now();
 
+        // A hidden child with its previous still-identical drawing is not stable.
+        // Reconfirming the same slot must invalidate that frame so the next
+        // normal tick rebuilds it without changing the configured size.
+        unsafe {
+            let _ = ShowWindow(overlay.window.0, SW_HIDE);
+        }
+        assert!(!overlay.rendered_current());
+        let same_geometry = overlay.geometry.as_ref().unwrap().1.clone();
+        overlay.update_geometry(Instant::now(), Some(same_geometry));
+        assert!(overlay.drawing.is_none());
+        assert!(overlay.background.is_none());
+        assert!(overlay.anchor().is_none());
+
+        // Reinstall the test frame to continue the independent stale-bounds test.
+        assert_eq!(
+            paint(overlay.window.0, &tokens.widget, &tokens.font, drawing),
+            Some(())
+        );
+        overlay.drawing = Some(drawing);
+        assert!(overlay.restore_above_taskbar(true));
         overlay.geometry.as_mut().unwrap().1.bar.left += 1;
         overlay.update_menu_target();
         assert!(!handle_button(WM_RBUTTONDOWN, center));

@@ -40,9 +40,10 @@ fn allow_backoff(
     observed: bool,
     uninterrupted: bool,
     same_layout: bool,
+    rendered_current: bool,
     latency: Duration,
 ) -> bool {
-    observed && uninterrupted && same_layout && latency <= FAST_SCAN
+    observed && uninterrupted && same_layout && rendered_current && latency <= FAST_SCAN
 }
 
 pub(super) struct WidgetFrame {
@@ -198,7 +199,8 @@ impl Manager {
                         && allow_backoff(
                             self.hooks.is_some(),
                             self.undisturbed && self.recover_until.is_none(),
-                            self.settled_layout(ui, &scan.displays),
+                            scan.displays == self.displays,
+                            self.rendered_layout(ui, &scan.displays),
                             now.saturating_duration_since(scan.started),
                         )
                     {
@@ -243,6 +245,7 @@ impl Manager {
                     self.displays = scan.displays;
                     self.has_scan = true;
                 } else {
+                    trace("discard-generation");
                     self.next_scan = self.next_scan.min(now + DEBOUNCE);
                 }
             }
@@ -274,15 +277,18 @@ impl Manager {
         changed
     }
 
-    fn settled_layout(&self, ui: &UiConfig, next: &[MonitorScan]) -> bool {
-        if self.overlays.is_empty() || next != self.displays {
+    fn rendered_layout(&self, ui: &UiConfig, next: &[MonitorScan]) -> bool {
+        if self.overlays.is_empty() {
             return false;
         }
         next.iter().all(|item| {
             ui.monitors
                 .widget_for(item.display.id.as_deref(), item.display.primary, ui)
                 .is_none()
-                || (self.overlays.contains_key(&item.display.source)
+                || (self
+                    .overlays
+                    .get(&item.display.source)
+                    .is_some_and(Overlay::rendered_current)
                     && item.geometry.as_ref().is_some_and(|geometry| {
                         geometry.gate == crate::taskbar_visibility::Gate::Normal
                     }))
@@ -373,14 +379,16 @@ mod tests {
 
     #[test]
     fn backoff_requires_an_unchanged_observed_fast_layout() {
-        assert!(allow_backoff(true, true, true, FAST_SCAN));
-        for (observed, quiet, same, latency) in [
-            (false, true, true, FAST_SCAN),
-            (true, false, true, FAST_SCAN),
-            (true, true, false, FAST_SCAN),
-            (true, true, true, FAST_SCAN + Duration::from_millis(1)),
+        assert!(allow_backoff(true, true, true, true, FAST_SCAN));
+        for (observed, quiet, same, rendered, latency) in [
+            (false, true, true, true, FAST_SCAN),
+            (true, false, true, true, FAST_SCAN),
+            (true, true, false, true, FAST_SCAN),
+            // Same geometry can still have no drawable slot or a hidden/expired HWND.
+            (true, true, true, false, FAST_SCAN),
+            (true, true, true, true, FAST_SCAN + Duration::from_millis(1)),
         ] {
-            assert!(!allow_backoff(observed, quiet, same, latency));
+            assert!(!allow_backoff(observed, quiet, same, rendered, latency));
         }
         // Leave headroom for scheduling, receiving a result and input updates.
         assert!(
