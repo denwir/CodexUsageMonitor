@@ -1,5 +1,9 @@
 # Статус разработки
 
+## Подготовка выпуска 0.4.4
+
+Выпуск включает слитый PR #47 (7a29375): устранение отмены стартовых сканов повторными событиями BatteryHub, Fluent-иконки и hover, общую компоновку кнопок и единый footer Dashboard. Владелец подтвердил итоговый интерфейс. Windows Quality Gate и Rust Security Audit PR #47 прошли. Cargo.toml и Cargo.lock синхронизированы на 0.4.4, обновлены README, CHANGELOG и RELEASE_NOTES. Новых зависимостей и изменений настроек нет. Полная ручная Windows-матрица не повторялась. На Windows x64 MSVC прошли cargo fmt --all -- --check, cargo clippy --locked --all-targets --all-features -- -D warnings, cargo test --locked --all-features (135 passed, 7 ignored), cargo build --locked --release и python scripts/check-release-version.py v0.4.4. Локальный portable-пакет прошёл проверку PE x64 и версий EXE, ZIP/EXE SHA-256 и mock smoke после распаковки. Тег создаётся только после локальных проверок и зелёных проверок релизного коммита; Release workflow проверяет пакет и создаёт черновик перед публикацией по запросу владельца.
+
 ## Приёмка и подготовка PR: запуск виджета и Dashboard (2026-12-28)
 
 Владелец проверил итоговую сборку и подтвердил «всё ок» после исправления запуска рядом с BatteryHub, обновления иконок/hover, переноса кнопок Compact в заголовок и унификации статуса подключения. Это подтверждение ручной приёмки итогового интерфейса; оно не означает прохождение полной матрицы Explorer restart, mixed-DPI и High Contrast.
