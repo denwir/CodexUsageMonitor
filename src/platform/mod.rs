@@ -34,12 +34,15 @@ use windows::{
         },
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
+            Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE},
             HiDpi::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
                 GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
             },
-            Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_F5},
+            Input::KeyboardAndMouse::{
+                EnableWindow, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+                VK_F5,
+            },
             Shell::{NIN_SELECT, NINF_KEY},
             WindowsAndMessaging::*,
         },
@@ -379,6 +382,7 @@ pub fn run_tray(
             freshness: Freshness::Missing,
             requested_resets: [None; 2],
             dpi: GetDpiForWindow(hwnd).max(96),
+            button_hover: HWND::default(),
             showing: false,
             dashboard_mode: DashboardMode::Compact,
             hover: Hover::Idle,
@@ -514,6 +518,9 @@ unsafe fn message_loop(hwnd: HWND, state: &RefCell<App>) -> Result<()> {
                     _ => {}
                 }
             }
+            if matches!(message.message, WM_MOUSEMOVE | WM_MOUSELEAVE) {
+                state.borrow_mut().button_pointer(&message);
+            }
             if state
                 .borrow()
                 .surface
@@ -610,6 +617,7 @@ struct App {
     freshness: Freshness,
     requested_resets: [Option<SystemTime>; 2],
     dpi: u32,
+    button_hover: HWND,
     showing: bool,
     dashboard_mode: DashboardMode,
     hover: Hover,
@@ -968,6 +976,7 @@ impl App {
     }
 
     fn hide(&mut self) {
+        self.button_hover = HWND::default();
         if self.showing {
             if self.hover.is_open() {
                 self.hover = Hover::Blocked;
@@ -1998,71 +2007,104 @@ impl App {
         }
     }
 
+    fn button_pointer(&mut self, message: &MSG) {
+        if message.hwnd != self.settings && message.hwnd != self.refresh {
+            return;
+        }
+        if message.message == WM_MOUSELEAVE && self.button_hover != message.hwnd {
+            return;
+        }
+        let next = if message.message == WM_MOUSELEAVE {
+            HWND::default()
+        } else {
+            message.hwnd
+        };
+        if next == self.button_hover {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.button_hover, next);
+        // SAFETY: Both controls and mouse tracking belong to this UI thread.
+        unsafe {
+            if !previous.is_invalid() {
+                let _ = InvalidateRect(Some(previous), None, false);
+            }
+            let _ = InvalidateRect(Some(message.hwnd), None, false);
+            if !next.is_invalid() {
+                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: next,
+                    dwHoverTime: 0,
+                });
+            }
+        }
+    }
+
     fn paint_button(&self, item: &DRAWITEMSTRUCT) {
         let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
-        let rgb = if selected {
-            self.appearance.palette.card
+        let hovered = self.button_hover == item.hwndItem;
+        let palette = self.appearance.palette;
+        let highlighted = (hovered || selected) && item.itemState.0 & ODS_DISABLED.0 == 0;
+        let background = if highlighted && palette.high_contrast {
+            palette.accent
+        } else if selected {
+            palette.card
+        } else if hovered {
+            palette.control
         } else {
-            self.appearance.palette.control
+            palette.window
         };
-        let (mut label, size) = if item.hwndItem == self.settings {
-            (['⚙' as u16], 20)
+        let ink = if item.itemState.0 & ODS_DISABLED.0 != 0 {
+            palette.secondary
+        } else if highlighted && palette.high_contrast {
+            palette.on_accent
+        } else if highlighted {
+            palette.accent
         } else {
-            (['↻' as u16], 18)
+            palette.text
         };
-        // SAFETY: WM_DRAWITEM supplies a live HDC and bounds. The icon font is restored before deletion.
+        let mut label = [if item.hwndItem == self.settings {
+            0xE713
+        } else {
+            0xE72C
+        }];
+        // SAFETY: WM_DRAWITEM supplies a live HDC. Restore GDI state before dropping the font.
         unsafe {
-            let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
             corners::control(
                 item.hDC,
                 item.rcItem,
                 px(self.tokens.widget.radius, self.dpi),
                 px(self.tokens.borders.focus, self.dpi),
                 [
-                    self.appearance.palette.window,
-                    if focused {
-                        self.appearance.palette.accent
+                    palette.window,
+                    if item.itemState.0 & ODS_FOCUS.0 != 0 {
+                        palette.accent
                     } else {
-                        rgb
+                        background
                     },
-                    rgb,
+                    background,
                 ],
             );
             let previous_mode = SetBkMode(item.hDC, TRANSPARENT);
-            let previous_color = SetTextColor(item.hDC, colorref(self.appearance.palette.text));
-            let font = CreateFontW(
-                -px(size, self.dpi),
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
+            let previous_color = SetTextColor(item.hDC, colorref(ink));
+            if let Ok((font, _)) = menu::native::resolve_font(
+                ["Segoe Fluent Icons", "Segoe MDL2 Assets"],
+                16,
+                FW_NORMAL.0 as u16,
+                self.dpi,
                 ANTIALIASED_QUALITY,
-                0,
-                w!("Segoe UI Symbol"),
-            );
-            let previous_font = if font.is_invalid() {
-                HGDIOBJ::default()
-            } else {
-                SelectObject(item.hDC, font.into())
-            };
-            let mut bounds = item.rcItem;
-            DrawTextW(
-                item.hDC,
-                &mut label,
-                &mut bounds,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            if !previous_font.is_invalid() {
-                SelectObject(item.hDC, previous_font);
-            }
-            if !font.is_invalid() {
-                let _ = DeleteObject(font.into());
+            ) {
+                let previous_font = SelectObject(item.hDC, font.0);
+                let mut bounds = item.rcItem;
+                DrawTextW(
+                    item.hDC,
+                    &mut label,
+                    &mut bounds,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                if !previous_font.is_invalid() {
+                    SelectObject(item.hDC, previous_font);
+                }
             }
             SetTextColor(item.hDC, previous_color);
             if previous_mode > 0 {
@@ -2325,6 +2367,32 @@ fn colorref(Rgb(r, g, b): Rgb) -> COLORREF {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_action_icons_fit_their_buttons_at_supported_dpi() {
+        // SAFETY: The test owns its memory DC and restores the font before RAII cleanup.
+        unsafe {
+            let dc = widget::Memory(CreateCompatibleDC(None));
+            assert!(!dc.0.is_invalid());
+            for dpi in [96, 120, 144, 192] {
+                let (font, _) = menu::native::resolve_font(
+                    ["Segoe Fluent Icons", "Segoe MDL2 Assets"],
+                    16,
+                    FW_NORMAL.0 as u16,
+                    dpi,
+                    ANTIALIASED_QUALITY,
+                )
+                .unwrap();
+                let _selected = widget::Selected::new(&dc, font.0).unwrap();
+                for icon in [0xE713, 0xE72C] {
+                    let mut size = SIZE::default();
+                    assert!(GetTextExtentPoint32W(dc.0, &[icon], &mut size).as_bool());
+                    assert!(size.cx > 0 && size.cx <= px(24, dpi));
+                    assert!(size.cy > 0 && size.cy <= px(24, dpi));
+                }
+            }
+        }
+    }
 
     #[test]
     fn tray_registration_warns_once_and_can_still_recover() {

@@ -16,6 +16,8 @@
 
 ## Manual Windows matrix
 
+- Cold-start Auto beside a taskbar child that repeatedly calls SetWindowPos with identical bounds (for example BatteryHub). Verify that the first scan is eventually accepted and the widget is drawn; then move/resize or hide/show the child and confirm collision fallback and recovery. Identical LOCATIONCHANGE must not cancel every scan; CREATE/SHOW/HIDE, unavailable bounds and actual motion must still invalidate the layout.
+
 - Issue #41: on Windows 11 with mock provider, open/close Start via mouse and Win key, then Search, ten cycles; repeat over borderless/exclusive fullscreen and two mixed-DPI displays. Verify that the widget follows its own panel and never comes over Start, a flyout or fullscreen; when geometry is unavailable the tray remains usable. Check popup/secondary click and recovery after close, taskbar reflow/autohide, Explorer restart. For diagnosis launch a separate QA process with `CODEX_USAGE_MONITOR_TRACE_TASKBAR=1` and capture its debugger output (only finite gate/hide/reuse codes; no titles, paths, IDs or usage data).
 
 - With an isolated Windows profile and mock provider, enable startup, sign out/in, verify one resident process with the selected profile and no persistent console. Delete/move the owned shortcut/EXE, verify status and explicit sync, disable Startup Apps in Windows and verify sync preserves OFF. Check portable history directory, turn off autostart and sign out/in to verify absence. Foreign shortcut and existing real profiles must remain untouched.
