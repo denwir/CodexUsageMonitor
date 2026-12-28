@@ -1,0 +1,142 @@
+name: Disposable paired performance A/B (temporary branch only)
+on:
+  push:
+    branches: ['bench/perf-integration-20261228']
+    paths: ['bench/cloud_perf/pinned.json']
+permissions:
+  contents: read
+concurrency:
+  group: isolated-perf-integration-20261228
+  cancel-in-progress: false
+jobs:
+  pins:
+    if: github.repository == 'denwir/CodexUsageMonitor'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      candidate: ${{ steps.manifest.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate immutable pins
+        id: manifest
+        run: |
+          python - <<'PY'
+          import json, os, re
+          p=json.load(open('bench/cloud_perf/pinned.json'))
+          assert p['baseline']=='a4230e232ddb16e31d2ca5f410bc540590dfd5ef'
+          for k in ('candidate','dashboard','auto'):
+              assert re.fullmatch('[a-f0-9]{40}',p[k])
+              assert p[k]!=p['baseline']
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              f.write('candidate='+p['candidate']+'\n')
+          print(p)
+          PY
+  quality:
+    needs: pins
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.pins.outputs.candidate }}
+          persist-credentials: false
+      - name: Setup locked compiler
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default 1.100.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc -vV
+          cargo -V
+      - name: Validate release metadata
+        run: python -c "import tomllib, subprocess, sys; v=tomllib.load(open('Cargo.toml','rb'))['package']['version']; subprocess.check_call([sys.executable,'scripts/check-release-version.py','v'+v])"
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Strict Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Full tests
+        run: cargo test --locked --all-features
+      - name: Exact candidate MSVC release build
+        run: cargo build --locked --release
+      - name: Mock smoke test
+        run: .\target\release\codex-usage-monitor.exe config.example.toml
+      - name: Verify portable packaging
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/package-release.ps1 -Tag "v$version" -Executable ./target/release/codex-usage-monitor.exe -OutputDirectory ./dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: optimized-candidate-windows-x64
+          path: target/release/codex-usage-monitor.exe
+          if-no-files-found: error
+          retention-days: 7
+  audit:
+    needs: pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.pins.outputs.candidate }}
+          persist-credentials: false
+      - name: Setup locked compiler and cargo-audit
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 install cargo-audit --version 0.23.0 --locked
+      - name: Security audit
+        run: cargo +1.100.1 audit
+  benchmark:
+    needs: pins
+    runs-on: windows-2025
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
+        with:
+          ref: 'a4230e232ddb16e31d2ca5f410bc540590dfd5ef'
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
+        with:
+          ref: ${{ needs.pins.outputs.candidate }}
+          path: after
+          persist-credentials: false
+      - name: Setup exact compiler
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default 1.100.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc -vV
+          cargo -V
+      - name: Verify source/build input parity and pins
+        run: python harness/bench/cloud_perf/verify.py
+      - name: Baseline release build
+        working-directory: before
+        run: cargo build --locked --release
+      - name: Optimized release build
+        working-directory: after
+        run: cargo build --locked --release
+      - name: Recheck source pins, build configuration and executable hashes
+        run: python harness/bench/cloud_perf/verify.py --built
+      - name: Measure both MSVC builds on the same VM
+        working-directory: harness
+        run: python -u bench/cloud_perf/pair.py ${{ matrix.repeat }} ../before/target/release/codex-usage-monitor.exe ../after/target/release/codex-usage-monitor.exe bench/cloud_perf/pinned.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: paired-perf-rep-${{ matrix.repeat }}
+          path: harness/bench-output/
+          if-no-files-found: warn
+          retention-days: 7
