@@ -2,46 +2,35 @@ name: Disposable paired performance A/B (temporary branch only)
 on:
   push:
     branches: ['bench/perf-integration-20261228']
-    paths: ['bench/cloud_perf/pinned.json']
+    paths: ['bench/cloud_perf/pinned.json', '.github/workflows/temporary-perf-integration.yml']
 permissions:
   contents: read
 concurrency:
   group: isolated-perf-integration-20261228
   cancel-in-progress: false
 jobs:
-  pins:
-    if: github.repository == 'denwir/CodexUsageMonitor'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      candidate: ${{ steps.manifest.outputs.candidate }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Validate immutable pins
-        id: manifest
-        run: |
-          python - <<'PY'
-          import json, os, re
-          p=json.load(open('bench/cloud_perf/pinned.json'))
-          assert p['baseline']=='a4230e232ddb16e31d2ca5f410bc540590dfd5ef'
-          for k in ('candidate','dashboard','auto'):
-              assert re.fullmatch('[a-f0-9]{40}',p[k])
-              assert p[k]!=p['baseline']
-          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
-              f.write('candidate='+p['candidate']+'\n')
-          print(p)
-          PY
   quality:
-    needs: pins
     runs-on: windows-2025
     timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: candidate
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ needs.pins.outputs.candidate }}
-          persist-credentials: false
+      - name: Fetch public integrated commit by exact SHA (no credentials)
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          public_checkout() {
+            local dir="$1" sha="$2"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            git init -q "$dir"
+            git -C "$dir" -c credential.helper= -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/denwir/CodexUsageMonitor.git "$sha"
+            git -C "$dir" -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+          }
+          public_checkout candidate cfc2148762a520f734ee0cc01b5af0acb5becb24
       - name: Setup locked compiler
         run: |
           rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
@@ -71,18 +60,31 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: optimized-candidate-windows-x64
-          path: target/release/codex-usage-monitor.exe
+          path: candidate/target/release/codex-usage-monitor.exe
           if-no-files-found: error
           retention-days: 7
   audit:
-    needs: pins
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: candidate
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ needs.pins.outputs.candidate }}
-          persist-credentials: false
+      - name: Fetch public integrated commit by exact SHA (no credentials)
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          public_checkout() {
+            local dir="$1" sha="$2"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            git init -q "$dir"
+            git -C "$dir" -c credential.helper= -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/denwir/CodexUsageMonitor.git "$sha"
+            git -C "$dir" -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+          }
+          public_checkout candidate cfc2148762a520f734ee0cc01b5af0acb5becb24
       - name: Setup locked compiler and cargo-audit
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -90,7 +92,6 @@ jobs:
       - name: Security audit
         run: cargo +1.100.1 audit
   benchmark:
-    needs: pins
     runs-on: windows-2025
     timeout-minutes: 55
     strategy:
@@ -98,20 +99,22 @@ jobs:
       matrix:
         repeat: [1, 2, 3]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
-        with:
-          path: harness
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
-        with:
-          ref: 'a4230e232ddb16e31d2ca5f410bc540590dfd5ef'
-          path: before
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
-        with:
-          ref: ${{ needs.pins.outputs.candidate }}
-          path: after
-          persist-credentials: false
+      - name: Fetch public exact harness, baseline and candidate commits (no credentials)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+          public_checkout() {
+            local dir="$1" sha="$2"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            git init -q "$dir"
+            git -C "$dir" -c credential.helper= -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/denwir/CodexUsageMonitor.git "$sha"
+            git -C "$dir" -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+          }
+          public_checkout harness "$GITHUB_SHA"
+          public_checkout before a4230e232ddb16e31d2ca5f410bc540590dfd5ef
+          public_checkout after cfc2148762a520f734ee0cc01b5af0acb5becb24
       - name: Setup exact compiler
         run: |
           rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
